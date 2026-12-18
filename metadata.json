@@ -1,0 +1,6 @@
+{
+  "name": "HUSTLE HUB",
+  "description": "Multi-tenant digital commerce SaaS platform for entrepreneurs to launch branded storefronts and sell legitimate digital products and authorised services.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

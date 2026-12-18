@@ -1,0 +1,1022 @@
+{
+  "entities": {
+    "UserRecord": {
+      "title": "UserRecord",
+      "description": "Private authenticated reseller account profile and onboarding state.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["reseller", "supplier", "admin"]
+        },
+        "emailVerified": {
+          "type": "boolean"
+        },
+        "onboardingCompleted": {
+          "type": "boolean"
+        },
+        "onboardingStep": {
+          "type": "string",
+          "enum": ["verify-email", "store-wizard", "completed"]
+        },
+        "intendedPlanId": {
+          "type": "string",
+          "enum": ["starter", "pro"]
+        },
+        "intendedBillingPeriod": {
+          "type": "string",
+          "enum": ["monthly", "quarterly", "yearly"]
+        },
+        "activeSubscriptionStatus": {
+          "type": "string",
+          "enum": ["none", "pending_payment"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "fullName",
+        "role",
+        "emailVerified",
+        "onboardingCompleted",
+        "onboardingStep",
+        "activeSubscriptionStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StoreSlugRecord": {
+      "title": "StoreSlugRecord",
+      "description": "Unique store URL slug reservation mapped to its owner UID and store ID.",
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["slug", "ownerUid", "storeId", "createdAt", "updatedAt"]
+    },
+    "StoreDraftRecord": {
+      "title": "StoreDraftRecord",
+      "description": "Private reseller storefront draft configured during the Store Setup Wizard.",
+      "type": "object",
+      "properties": {
+        "storeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "storeName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "storeSlug": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 48
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "themeMode": {
+          "type": "string",
+          "enum": ["light", "dark"]
+        },
+        "paletteId": {
+          "type": "string",
+          "enum": ["amber-noir", "emerald-mint", "cobalt-slate", "terracotta-ivory", "monochrome"]
+        },
+        "typographyStyle": {
+          "type": "string",
+          "enum": ["modern-sans", "editorial-serif", "bold-grotesque"]
+        },
+        "logoDataUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200000
+        },
+        "logoFileName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "contactEmail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 254
+        },
+        "contactPhone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "defaultMarkupPercent": {
+          "type": "number"
+        },
+        "productPriceOverrides": {
+          "type": "object"
+        },
+        "selectedProductIds": {
+          "type": "array"
+        },
+        "intendedPlanId": {
+          "type": "string",
+          "enum": ["starter", "pro"]
+        },
+        "intendedBillingPeriod": {
+          "type": "string",
+          "enum": ["monthly", "quarterly", "yearly"]
+        },
+        "wizardStep": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft_private"]
+        },
+        "published": {
+          "type": "boolean"
+        },
+        "subscriptionActivated": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeId",
+        "ownerUid",
+        "storeName",
+        "storeSlug",
+        "description",
+        "themeMode",
+        "paletteId",
+        "typographyStyle",
+        "logoDataUrl",
+        "logoFileName",
+        "contactEmail",
+        "contactPhone",
+        "defaultMarkupPercent",
+        "productPriceOverrides",
+        "selectedProductIds",
+        "intendedPlanId",
+        "intendedBillingPeriod",
+        "wizardStep",
+        "status",
+        "published",
+        "subscriptionActivated",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-managed administrator role marker.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedAt"]
+    },
+    "SubscriptionPaymentRecord": {
+      "title": "SubscriptionPaymentRecord",
+      "description": "Sandbox subscription payment transaction record in integer kobo.",
+      "type": "object",
+      "properties": {
+        "reference": { "type": "string", "minLength": 8, "maxLength": 80 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planId": { "type": "string", "enum": ["starter", "pro"] },
+        "billingPeriod": { "type": "string", "enum": ["monthly", "quarterly", "yearly"] },
+        "channel": { "type": "string", "enum": ["bank_transfer", "card"] },
+        "provider": { "type": "string", "enum": ["paystack"] },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "liveChargeExecuted": { "type": "boolean" },
+        "currency": { "type": "string", "enum": ["NGN"] },
+        "amountKobo": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "successful", "failed", "expired", "refunded"] },
+        "idempotencyKey": { "type": "string", "minLength": 6, "maxLength": 80 },
+        "serverVerified": { "type": "boolean" },
+        "serverProof": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "expiresAt": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "verifiedAt": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "reference",
+        "uid",
+        "planId",
+        "billingPeriod",
+        "channel",
+        "provider",
+        "environment",
+        "liveChargeExecuted",
+        "currency",
+        "amountKobo",
+        "status",
+        "idempotencyKey",
+        "serverVerified",
+        "serverProof",
+        "expiresAt",
+        "verifiedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SubscriptionRecord": {
+      "title": "SubscriptionRecord",
+      "description": "Sandbox reseller subscription entitlement record linked to verified payment reference.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planId": { "type": "string", "enum": ["starter", "pro"] },
+        "billingPeriod": { "type": "string", "enum": ["monthly", "quarterly", "yearly"] },
+        "status": { "type": "string", "enum": ["inactive", "pending", "active", "expired", "cancelled"] },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "liveBillingActive": { "type": "boolean" },
+        "lastPaymentRef": { "type": "string", "minLength": 8, "maxLength": 80 },
+        "amountKobo": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["NGN"] },
+        "startedAt": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "expiresAt": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "planId",
+        "billingPeriod",
+        "status",
+        "environment",
+        "liveBillingActive",
+        "lastPaymentRef",
+        "amountKobo",
+        "currency",
+        "startedAt",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Immutable operational audit entry for payments, supplier reviews, and order/refund actions.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "resourceType": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "resourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "logId",
+        "actorUid",
+        "action",
+        "resourceType",
+        "resourceId",
+        "environment",
+        "summary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupplierProfile": {
+      "title": "SupplierProfile",
+      "description": "Supplier application and admin-moderated approval state with PII restricted to owner and admins.",
+      "type": "object",
+      "properties": {
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "contactEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 254 },
+        "contactPhone": { "type": "string", "minLength": 5, "maxLength": 32 },
+        "categoriesSupported": { "type": "array" },
+        "complianceAttestationAccepted": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "enum": ["pending_review", "approved", "rejected", "suspended"] },
+        "reviewedByAdminUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "reviewNotes": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "supplierId",
+        "ownerUid",
+        "businessName",
+        "contactEmail",
+        "contactPhone",
+        "categoriesSupported",
+        "complianceAttestationAccepted",
+        "approvalStatus",
+        "reviewedByAdminUid",
+        "reviewNotes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogProductRecord": {
+      "title": "CatalogProductRecord",
+      "description": "Authorised digital catalog item submitted by an admin-approved supplier with integer kobo pricing.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "imageUrl": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supplierDisplayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "supplierCostKobo": { "type": "integer" },
+        "suggestedSellingPriceKobo": { "type": "integer" },
+        "platformFeeRateBps": { "type": "integer" },
+        "availability": { "type": "string", "enum": ["in_stock", "low_stock", "out_of_stock"] },
+        "subscriptionEligibility": { "type": "string", "enum": ["starter_and_pro", "pro_only"] },
+        "fulfilmentMethod": { "type": "string", "enum": ["instant_digital", "qr_activation", "partner_seat", "api_allocation"] },
+        "estimatedFulfilmentTime": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["pending_approval", "active", "draft", "rejected"] },
+        "isDemoData": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "productId",
+        "name",
+        "description",
+        "category",
+        "imageUrl",
+        "supplierId",
+        "supplierDisplayName",
+        "supplierCostKobo",
+        "suggestedSellingPriceKobo",
+        "platformFeeRateBps",
+        "availability",
+        "subscriptionEligibility",
+        "fulfilmentMethod",
+        "estimatedFulfilmentTime",
+        "status",
+        "isDemoData",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupplierActivityRecord": {
+      "title": "SupplierActivityRecord",
+      "description": "Immutable supplier onboarding, product submission, and admin review log.",
+      "type": "object",
+      "properties": {
+        "activityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "activityId",
+        "supplierId",
+        "actorUid",
+        "action",
+        "summary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Immutable integer-kobo sandbox order with frozen historical financial snapshot and strict lifecycle status.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeSlug": { "type": "string", "minLength": 0, "maxLength": 48 },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "productName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "subscriptionEligibility": { "type": "string", "enum": ["starter_and_pro", "pro_only"] },
+        "quantity": { "type": "integer" },
+        "unitSellingPriceKobo": { "type": "integer" },
+        "unitCostKobo": { "type": "integer" },
+        "platformFeeRateBps": { "type": "integer" },
+        "platformFeeKobo": { "type": "integer" },
+        "gatewayFeeKobo": { "type": "integer" },
+        "gatewayFeeEstimated": { "type": "boolean" },
+        "totalFeesKobo": { "type": "integer" },
+        "totalAmountKobo": { "type": "integer" },
+        "totalCostKobo": { "type": "integer" },
+        "feeKobo": { "type": "integer" },
+        "grossMarginKobo": { "type": "integer" },
+        "resellerEarningsKobo": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["NGN"] },
+        "orderStatus": {
+          "type": "string",
+          "enum": ["pending_payment", "paid", "processing", "fulfilled", "completed", "failed", "refund_pending", "refunded"]
+        },
+        "paymentStatus": { "type": "string", "enum": ["pending", "paid", "failed", "refunded"] },
+        "fulfilmentStatus": { "type": "string", "enum": ["unfulfilled", "queued", "delivered", "failed", "cancelled"] },
+        "previousOrderStatus": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "paymentReference": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "fulfilmentReference": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "fulfilmentNote": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "isDemoOrder": { "type": "boolean" },
+        "trackingLinkId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "trackingToken": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "referralCode": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "referrerUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "referrerEmail": { "type": "string", "minLength": 0, "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderId",
+        "storeId",
+        "storeSlug",
+        "storeName",
+        "resellerId",
+        "customerUid",
+        "customerName",
+        "customerEmail",
+        "productId",
+        "productName",
+        "category",
+        "subscriptionEligibility",
+        "quantity",
+        "unitSellingPriceKobo",
+        "unitCostKobo",
+        "platformFeeRateBps",
+        "totalAmountKobo",
+        "totalCostKobo",
+        "feeKobo",
+        "grossMarginKobo",
+        "resellerEarningsKobo",
+        "currency",
+        "orderStatus",
+        "paymentStatus",
+        "fulfilmentStatus",
+        "previousOrderStatus",
+        "paymentReference",
+        "fulfilmentReference",
+        "fulfilmentNote",
+        "environment",
+        "isDemoOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RefundRecord": {
+      "title": "RefundRecord",
+      "description": "Sandbox refund request and admin-reviewed ledger adjustment record.",
+      "type": "object",
+      "properties": {
+        "refundId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "initiatingUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "refundReason": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "refundAmountKobo": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["NGN"] },
+        "refundStatus": { "type": "string", "enum": ["requested", "approved_recorded", "rejected"] },
+        "reviewedByAdminUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "reviewNotes": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "livePayoutExecuted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "refundId",
+        "orderId",
+        "storeId",
+        "resellerId",
+        "customerUid",
+        "initiatingUid",
+        "refundReason",
+        "refundAmountKobo",
+        "currency",
+        "refundStatus",
+        "reviewedByAdminUid",
+        "reviewNotes",
+        "environment",
+        "livePayoutExecuted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LedgerTransactionRecord": {
+      "title": "LedgerTransactionRecord",
+      "description": "Immutable double-entry kobo accounting transaction.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "customer_payment",
+            "acquisition_cost",
+            "platform_fee",
+            "processing_fee",
+            "reseller_margin",
+            "settlement_release",
+            "refund_reversal",
+            "adjustment",
+            "withdrawal_reservation",
+            "withdrawal_release",
+            "withdrawal_completion"
+          ]
+        },
+        "description": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "orderId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "withdrawalId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "reversalOfTransactionId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "currency": { "type": "string", "enum": ["NGN"] },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "posted": { "type": "boolean" },
+        "immutable": { "type": "boolean" },
+        "totalDebitKobo": { "type": "integer" },
+        "totalCreditKobo": { "type": "integer" },
+        "entries": { "type": "array" },
+        "monthKey": { "type": "string", "minLength": 7, "maxLength": 7 },
+        "occurredAt": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionId",
+        "resellerId",
+        "actorUid",
+        "category",
+        "description",
+        "orderId",
+        "withdrawalId",
+        "reversalOfTransactionId",
+        "idempotencyKey",
+        "currency",
+        "environment",
+        "posted",
+        "immutable",
+        "totalDebitKobo",
+        "totalCreditKobo",
+        "entries",
+        "monthKey",
+        "occurredAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BankAccountRecord": {
+      "title": "BankAccountRecord",
+      "description": "Masked sandbox payout destination account (plaintext NUBAN excluded).",
+      "type": "object",
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bankCode": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "bankName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "accountHolderName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "maskedAccountNumber": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "last4": { "type": "string", "minLength": 4, "maxLength": 4 },
+        "accountFingerprint": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "verificationStatus": { "type": "string", "enum": ["sandbox_unverified", "paystack_test_resolved"] },
+        "verificationNote": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "isDefault": { "type": "boolean" },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "updateHistory": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "accountId",
+        "resellerId",
+        "bankCode",
+        "bankName",
+        "accountHolderName",
+        "maskedAccountNumber",
+        "last4",
+        "accountFingerprint",
+        "verificationStatus",
+        "verificationNote",
+        "isDefault",
+        "environment",
+        "updateHistory",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WithdrawalSecurityRecord": {
+      "title": "WithdrawalSecurityRecord",
+      "description": "Server-side scrypt-hashed withdrawal PIN and brute-force lockout state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "pinHash": { "type": "string", "minLength": 32, "maxLength": 256 },
+        "failedAttempts": { "type": "integer" },
+        "lockedUntil": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "pinUpdatedAt": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "pinHash", "failedAttempts", "lockedUntil", "pinUpdatedAt", "environment", "createdAt", "updatedAt"]
+    },
+    "WithdrawalRecord": {
+      "title": "WithdrawalRecord",
+      "description": "Sandbox withdrawal request with ledger reservation and explicit livePayoutExecuted=false.",
+      "type": "object",
+      "properties": {
+        "withdrawalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bankAccountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bankName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "bankCode": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "accountHolderName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "maskedAccountNumber": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "grossAmountKobo": { "type": "integer" },
+        "feeKobo": { "type": "integer" },
+        "netPayoutKobo": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["NGN"] },
+        "status": {
+          "type": "string",
+          "enum": ["requested", "pending_review", "approved", "processing", "completed", "rejected", "failed", "cancelled"]
+        },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "reservationTransactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "releaseTransactionId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "completionTransactionId": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "requestedAt": { "type": "string", "minLength": 10, "maxLength": 64 },
+        "reviewedByAdminUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "rejectionReason": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "adminNote": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "livePayoutExecuted": { "type": "boolean" },
+        "environment": { "type": "string", "enum": ["sandbox"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "withdrawalId",
+        "resellerId",
+        "bankAccountId",
+        "bankName",
+        "bankCode",
+        "accountHolderName",
+        "maskedAccountNumber",
+        "grossAmountKobo",
+        "feeKobo",
+        "netPayoutKobo",
+        "currency",
+        "status",
+        "idempotencyKey",
+        "reservationTransactionId",
+        "releaseTransactionId",
+        "completionTransactionId",
+        "requestedAt",
+        "reviewedByAdminUid",
+        "rejectionReason",
+        "adminNote",
+        "livePayoutExecuted",
+        "environment",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomerOverrideRecord": {
+      "title": "CustomerOverrideRecord",
+      "description": "Store-scoped customer display correction, CRM note, or privacy anonymization marker.",
+      "type": "object",
+      "properties": {
+        "customerKey": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "notes": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["active", "anonymized"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerKey", "resellerId", "status", "createdAt", "updatedAt"]
+    },
+    "TrackingLinkRecord": {
+      "title": "TrackingLinkRecord",
+      "description": "Store campaign tracking link and QR destination record.",
+      "type": "object",
+      "properties": {
+        "linkId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeSlug": { "type": "string", "minLength": 2, "maxLength": 48 },
+        "label": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "campaign": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "channel": { "type": "string", "enum": ["whatsapp", "instagram", "tiktok", "qr_print", "direct", "other"] },
+        "token": { "type": "string", "minLength": 6, "maxLength": 64 },
+        "destinationPath": { "type": "string", "minLength": 5, "maxLength": 250 },
+        "active": { "type": "boolean" },
+        "totalVisits": { "type": "integer" },
+        "uniqueVisits": { "type": "integer" },
+        "attributedOrders": { "type": "integer" },
+        "attributedRevenueKobo": { "type": "integer" },
+        "storePublishedStatus": { "type": "string", "enum": ["active", "draft_private"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "linkId",
+        "resellerId",
+        "storeSlug",
+        "label",
+        "campaign",
+        "channel",
+        "token",
+        "destinationPath",
+        "active",
+        "totalVisits",
+        "uniqueVisits",
+        "attributedOrders",
+        "attributedRevenueKobo",
+        "storePublishedStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackingVisitRecord": {
+      "title": "TrackingVisitRecord",
+      "description": "Deduplicated non-PII daily visit record for a tracking link.",
+      "type": "object",
+      "properties": {
+        "visitId": { "type": "string", "minLength": 6, "maxLength": 128 },
+        "linkId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "token": { "type": "string", "minLength": 6, "maxLength": 64 },
+        "utcDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["visitId", "linkId", "resellerId", "token", "utcDate", "createdAt", "updatedAt"]
+    },
+    "StoreNoticeRecord": {
+      "title": "StoreNoticeRecord",
+      "description": "Sanitized customer storefront announcement banner gated by active subscription.",
+      "type": "object",
+      "properties": {
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "storeSlug": { "type": "string", "minLength": 2, "maxLength": 48 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 90 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 280 },
+        "tone": { "type": "string", "enum": ["info", "promo", "hours"] },
+        "enabled": { "type": "boolean" },
+        "expiresAt": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "isPublicStoreActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["resellerId", "storeSlug", "title", "message", "tone", "enabled", "expiresAt", "isPublicStoreActive", "createdAt", "updatedAt"]
+    },
+    "ReferralConfigRecord": {
+      "title": "ReferralConfigRecord",
+      "description": "Per-store referral reward rules and earnings caps.",
+      "type": "object",
+      "properties": {
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "rewardType": { "type": "string", "enum": ["fixed_kobo", "percentage_bps"] },
+        "rewardValue": { "type": "integer" },
+        "maxRewardPerOrderKobo": { "type": "integer" },
+        "minimumOrderAmountKobo": { "type": "integer" },
+        "referralCodePrefix": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["resellerId", "enabled", "rewardType", "rewardValue", "maxRewardPerOrderKobo", "minimumOrderAmountKobo", "referralCodePrefix", "createdAt", "updatedAt"]
+    },
+    "ReferralCodeRecord": {
+      "title": "ReferralCodeRecord",
+      "description": "Issued referral code bound to store and referrer identity.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referrerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referrerEmail": { "type": "string", "minLength": 3, "maxLength": 254 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "resellerId", "referrerUid", "referrerEmail", "active", "createdAt", "updatedAt"]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Attributed referral reward record with anti-abuse and refund reversal status.",
+      "type": "object",
+      "properties": {
+        "referralId": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "resellerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referrerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referrerEmail": { "type": "string", "minLength": 0, "maxLength": 254 },
+        "referredCustomerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "referredCustomerEmail": { "type": "string", "minLength": 0, "maxLength": 254 },
+        "referralCode": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "rewardAmountKobo": { "type": "integer" },
+        "orderEarningsKobo": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending_order", "qualified", "reversed_refund", "rejected_abuse"] },
+        "rejectionReason": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "referralId",
+        "resellerId",
+        "orderId",
+        "referrerUid",
+        "referrerEmail",
+        "referredCustomerUid",
+        "referredCustomerEmail",
+        "referralCode",
+        "rewardAmountKobo",
+        "orderEarningsKobo",
+        "status",
+        "rejectionReason",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Private user account metadata, role, and onboarding state."
+    },
+    "/storeSlugs/{slug}": {
+      "schema": { "$ref": "#/entities/StoreSlugRecord" },
+      "description": "Unique store URL slug reservations preventing duplicate storefront slugs."
+    },
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/StoreDraftRecord" },
+      "description": "Private reseller draft store configuration created during onboarding."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Administrator privilege lookup documents."
+    },
+    "/subscriptionPayments/{paymentRef}": {
+      "schema": { "$ref": "#/entities/SubscriptionPaymentRecord" },
+      "description": "Sandbox subscription payment initiation and verification records."
+    },
+    "/subscriptions/{uid}": {
+      "schema": { "$ref": "#/entities/SubscriptionRecord" },
+      "description": "Sandbox subscription entitlement records bound to verified payment records."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Append-only operational audit trail."
+    },
+    "/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/SupplierProfile" },
+      "description": "Supplier profiles with admin-gated approval and isolated contact info."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/CatalogProductRecord" },
+      "description": "Structured digital products with kobo pricing and admin moderation."
+    },
+    "/supplierActivity/{activityId}": {
+      "schema": { "$ref": "#/entities/SupplierActivityRecord" },
+      "description": "Immutable supplier activity and moderation records."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Customer and reseller sandbox orders with frozen kobo financial snapshots."
+    },
+    "/refunds/{refundId}": {
+      "schema": { "$ref": "#/entities/RefundRecord" },
+      "description": "Admin-moderated sandbox refund requests and financial adjustment audit trail."
+    },
+    "/ledgerTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/LedgerTransactionRecord" },
+      "description": "Immutable double-entry accounting journal entries in integer kobo."
+    },
+    "/bankAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/BankAccountRecord" },
+      "description": "Masked sandbox payout bank destinations owned by resellers."
+    },
+    "/withdrawalSecurity/{uid}": {
+      "schema": { "$ref": "#/entities/WithdrawalSecurityRecord" },
+      "description": "Server-hashed withdrawal security PIN and lockout telemetry."
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/WithdrawalRecord" },
+      "description": "Sandbox withdrawal requests with ledger reservation and admin review."
+    },
+    "/customerRecords/{customerKey}": {
+      "schema": { "$ref": "#/entities/CustomerOverrideRecord" },
+      "description": "Store-isolated customer privacy overrides and CRM notes."
+    },
+    "/trackingLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/TrackingLinkRecord" },
+      "description": "Reseller campaign tracking links and QR destination configs."
+    },
+    "/trackingVisits/{visitId}": {
+      "schema": { "$ref": "#/entities/TrackingVisitRecord" },
+      "description": "Non-PII UTC-day deduplicated tracking link visit records."
+    },
+    "/storeNotices/{resellerId}": {
+      "schema": { "$ref": "#/entities/StoreNoticeRecord" },
+      "description": "Public storefront announcement banners gated on store active status."
+    },
+    "/referralConfigs/{resellerId}": {
+      "schema": { "$ref": "#/entities/ReferralConfigRecord" },
+      "description": "Store referral reward rules and earnings cap settings."
+    },
+    "/referralCodes/{code}": {
+      "schema": { "$ref": "#/entities/ReferralCodeRecord" },
+      "description": "Issued referral codes bound to store and referrer."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/ReferralRecord" },
+      "description": "Attributed referral rewards and anti-abuse / refund statuses."
+    }
+  }
+}
