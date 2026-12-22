@@ -35,10 +35,16 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function hasValidAdminMarker() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.grantedAt is timestamp;
+    }
+
     function isAdmin() {
       return isVerified() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        (request.auth.token.email == 'abdullahimoyo66@gmail.com')
+        hasValidAdminMarker()
+        || (request.auth.token.email == 'abdullahimoyo66@gmail.com')
       );
     }
 
@@ -310,6 +316,11 @@ service cloud.firestore {
           'liveChargeExecuted',
           'currency',
           'amountKobo',
+          'originalAmountKobo',
+          'discountAmountKobo',
+          'renewalAmountKobo',
+          'introPromoApplied',
+          'introPromoCode',
           'status',
           'idempotencyKey',
           'serverVerified',
@@ -330,7 +341,24 @@ service cloud.firestore {
         && data.liveChargeExecuted == false
         && data.currency == 'NGN'
         && data.amountKobo is int
-        && data.amountKobo in [500000, 1350000, 5000000, 1800000, 4860000, 18000000]
+        && data.amountKobo in [425000, 500000, 1350000, 5000000, 1530000, 1800000, 4860000, 18000000]
+        && (!('originalAmountKobo' in data) || (data.originalAmountKobo is int && data.originalAmountKobo >= data.amountKobo))
+        && (!('discountAmountKobo' in data) || (data.discountAmountKobo is int && data.discountAmountKobo >= 0))
+        && (!('renewalAmountKobo' in data) || (data.renewalAmountKobo is int && data.renewalAmountKobo in [500000, 1350000, 5000000, 1800000, 4860000, 18000000]))
+        && (!('introPromoApplied' in data) || data.introPromoApplied is bool)
+        && (!('introPromoCode' in data) || (data.introPromoCode is string && data.introPromoCode.size() <= 40))
+        && (
+          !('introPromoApplied' in data)
+          || data.introPromoApplied == false
+          || (
+            data.billingPeriod == 'monthly'
+            && data.introPromoCode == 'FIRST_MONTH_15'
+            && (
+              (data.planId == 'starter' && data.amountKobo == 425000 && data.originalAmountKobo == 500000 && data.discountAmountKobo == 75000 && data.renewalAmountKobo == 500000)
+              || (data.planId == 'pro' && data.amountKobo == 1530000 && data.originalAmountKobo == 1800000 && data.discountAmountKobo == 270000 && data.renewalAmountKobo == 1800000)
+            )
+          )
+        )
         && data.status in ['pending', 'successful', 'failed', 'expired', 'refunded']
         && data.idempotencyKey is string && data.idempotencyKey.size() >= 6 && data.idempotencyKey.size() <= 80
         && data.serverVerified is bool
@@ -366,6 +394,12 @@ service cloud.firestore {
           'liveBillingActive',
           'lastPaymentRef',
           'amountKobo',
+          'originalAmountKobo',
+          'discountAmountKobo',
+          'renewalAmountKobo',
+          'introPromoApplied',
+          'introPromoCode',
+          'introPromoRedeemed',
           'currency',
           'startedAt',
           'expiresAt',
@@ -381,10 +415,76 @@ service cloud.firestore {
         && data.liveBillingActive == false
         && isValidId(data.lastPaymentRef)
         && data.amountKobo is int
-        && data.amountKobo in [500000, 1350000, 5000000, 1800000, 4860000, 18000000]
+        && data.amountKobo in [425000, 500000, 1350000, 5000000, 1530000, 1800000, 4860000, 18000000]
+        && (!('originalAmountKobo' in data) || (data.originalAmountKobo is int && data.originalAmountKobo >= data.amountKobo))
+        && (!('discountAmountKobo' in data) || (data.discountAmountKobo is int && data.discountAmountKobo >= 0))
+        && (!('renewalAmountKobo' in data) || (data.renewalAmountKobo is int && data.renewalAmountKobo in [500000, 1350000, 5000000, 1800000, 4860000, 18000000]))
+        && (!('introPromoApplied' in data) || data.introPromoApplied is bool)
+        && (!('introPromoCode' in data) || (data.introPromoCode is string && data.introPromoCode.size() <= 40))
+        && (!('introPromoRedeemed' in data) || data.introPromoRedeemed is bool)
+        && (
+          !('introPromoApplied' in data)
+          || data.introPromoApplied == false
+          || (
+            data.billingPeriod == 'monthly'
+            && data.introPromoCode == 'FIRST_MONTH_15'
+            && (
+              (data.planId == 'starter' && data.amountKobo == 425000)
+              || (data.planId == 'pro' && data.amountKobo == 1530000)
+            )
+          )
+        )
         && data.currency == 'NGN'
         && data.startedAt is string && data.startedAt.size() <= 64
         && data.expiresAt is string && data.expiresAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPromoRedemption(data, redemptionKey) {
+      return data.keys().hasAll([
+          'redemptionKey',
+          'promoCode',
+          'uid',
+          'emailHash',
+          'planId',
+          'paymentRef',
+          'originalAmountKobo',
+          'discountAmountKobo',
+          'discountedAmountKobo',
+          'redeemedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'redemptionKey',
+          'promoCode',
+          'uid',
+          'emailHash',
+          'planId',
+          'paymentRef',
+          'originalAmountKobo',
+          'discountAmountKobo',
+          'discountedAmountKobo',
+          'redeemedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(redemptionKey)
+        && data.redemptionKey == redemptionKey
+        && data.promoCode == 'FIRST_MONTH_15'
+        && isValidId(data.uid)
+        && data.emailHash is string && data.emailHash.size() >= 32 && data.emailHash.size() <= 64
+        && data.planId in ['starter', 'pro']
+        && isValidId(data.paymentRef)
+        && data.originalAmountKobo is int
+        && data.discountAmountKobo is int
+        && data.discountedAmountKobo is int
+        && (
+          (data.planId == 'starter' && data.originalAmountKobo == 500000 && data.discountAmountKobo == 75000 && data.discountedAmountKobo == 425000)
+          || (data.planId == 'pro' && data.originalAmountKobo == 1800000 && data.discountAmountKobo == 270000 && data.discountedAmountKobo == 1530000)
+        )
+        && data.redeemedAt is string && data.redeemedAt.size() >= 1 && data.redeemedAt.size() <= 64
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -476,6 +576,27 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    match /promoRedemptions/{redemptionKey} {
+      allow get: if isValidId(redemptionKey) && isVerified();
+      allow list: if isAdmin() || (isVerified() && resource.data.uid == request.auth.uid);
+
+      allow create: if isVerified()
+        && isValidId(redemptionKey)
+        && isValidPromoRedemption(incoming(), redemptionKey)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/promoRedemptions/$(redemptionKey))
+        && existsAfter(/databases/$(database)/documents/subscriptionPayments/$(incoming().paymentRef))
+        && getAfter(/databases/$(database)/documents/subscriptionPayments/$(incoming().paymentRef)).data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/subscriptionPayments/$(incoming().paymentRef)).data.status == 'successful'
+        && getAfter(/databases/$(database)/documents/subscriptionPayments/$(incoming().paymentRef)).data.serverVerified == true
+        && getAfter(/databases/$(database)/documents/subscriptionPayments/$(incoming().paymentRef)).data.introPromoApplied == true
+        && getAfter(/databases/$(database)/documents/subscriptionPayments/$(incoming().paymentRef)).data.amountKobo == incoming().discountedAmountKobo;
+
+      allow update, delete: if false;
+    }
+
     match /subscriptions/{uid} {
       allow get: if isValidId(uid) && ((isVerified() && isOwner(uid)) || isAdmin());
       allow list: if isAdmin() || (isVerified() && resource.data.uid == request.auth.uid);
@@ -506,6 +627,7 @@ service cloud.firestore {
           isAdmin()
           || (
             isOwner(uid)
+            && (!('introPromoRedeemed' in existing()) || existing().introPromoRedeemed == false || incoming().introPromoRedeemed == true)
             && (
               incoming().status in ['pending', 'inactive', 'expired']
               || (
@@ -566,6 +688,49 @@ service cloud.firestore {
         && data.reviewNotes is string && data.reviewNotes.size() <= 500
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidSuspendedSupplier(data, supplierId) {
+      return data.keys().hasAll([
+          'supplierId',
+          'suspended',
+          'deactivationComplete',
+          'totalProducts',
+          'deactivatedProducts',
+          'remainingActiveProducts',
+          'operationId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'supplierId',
+          'suspended',
+          'deactivationComplete',
+          'totalProducts',
+          'deactivatedProducts',
+          'remainingActiveProducts',
+          'operationId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(supplierId)
+        && data.supplierId == supplierId
+        && data.suspended is bool
+        && data.deactivationComplete is bool
+        && data.totalProducts is int && data.totalProducts >= 0
+        && data.deactivatedProducts is int && data.deactivatedProducts >= 0
+        && data.remainingActiveProducts is int && data.remainingActiveProducts >= 0
+        && isValidId(data.operationId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isProductSupplierAllowedForBuyer(supplierId) {
+      return isValidId(supplierId)
+        && (
+          !exists(/databases/$(database)/documents/suspendedSuppliers/$(supplierId))
+          || get(/databases/$(database)/documents/suspendedSuppliers/$(supplierId)).data.suspended != true
+        );
     }
 
     function isValidCatalogProduct(data, productId) {
@@ -682,7 +847,11 @@ service cloud.firestore {
         && isValidAuditLog(incoming(), logId)
         && incoming().actorUid == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || !incoming().action.matches('^(admin|platform|system|ledger_admin)_.*')
+        );
 
       allow update, delete: if false;
     }
@@ -724,16 +893,41 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    match /suspendedSuppliers/{supplierId} {
+      allow get: if isValidId(supplierId) && isVerified();
+      allow list: if isVerified();
+
+      allow create: if isAdmin()
+        && isValidSuspendedSupplier(incoming(), supplierId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/suspendedSuppliers/$(supplierId));
+
+      allow update: if isAdmin()
+        && isValidSuspendedSupplier(incoming(), supplierId)
+        && incoming().supplierId == existing().supplierId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin();
+    }
+
     match /products/{productId} {
       allow get: if isValidId(productId) && isVerified() && (
-        resource.data.status == 'active'
+        isAdmin()
         || resource.data.supplierId == request.auth.uid
-        || isAdmin()
+        || (
+          resource.data.status == 'active'
+          && isProductSupplierAllowedForBuyer(resource.data.supplierId)
+        )
       );
       allow list: if isAdmin() || (
         isVerified() && (
-          resource.data.status == 'active'
-          || resource.data.supplierId == request.auth.uid
+          resource.data.supplierId == request.auth.uid
+          || (
+            resource.data.status == 'active'
+            && isProductSupplierAllowedForBuyer(resource.data.supplierId)
+          )
         )
       );
 
@@ -754,7 +948,16 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
+          (
+            isAdmin()
+            && (
+              incoming().status != 'active'
+              || (
+                exists(/databases/$(database)/documents/suppliers/$(existing().supplierId))
+                && get(/databases/$(database)/documents/suppliers/$(existing().supplierId)).data.approvalStatus == 'approved'
+              )
+            )
+          )
           || (
             existing().supplierId == request.auth.uid
             && incoming().status == existing().status
@@ -777,6 +980,41 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
 
       allow update, delete: if false;
+    }
+
+    function isValidVirtualNumberSelection(sel) {
+      return sel is map
+        && sel.keys().hasAll([
+          'isoCode',
+          'countryName',
+          'dialCode',
+          'serviceCode',
+          'serviceLabel',
+          'numberType',
+          'availabilityMode',
+          'reservationId',
+          'demoPreviewIdentifier'
+        ])
+        && sel.keys().hasOnly([
+          'isoCode',
+          'countryName',
+          'dialCode',
+          'serviceCode',
+          'serviceLabel',
+          'numberType',
+          'availabilityMode',
+          'reservationId',
+          'demoPreviewIdentifier'
+        ])
+        && sel.isoCode is string && sel.isoCode.size() == 2 && sel.isoCode.matches('^[A-Z]{2}$')
+        && sel.countryName is string && sel.countryName.size() >= 2 && sel.countryName.size() <= 100
+        && sel.dialCode is string && sel.dialCode.size() >= 2 && sel.dialCode.size() <= 12
+        && sel.serviceCode in ['whatsapp_business', 'telegram', 'sms_verification', 'voice_business', 'ecommerce_otp']
+        && sel.serviceLabel is string && sel.serviceLabel.size() >= 2 && sel.serviceLabel.size() <= 80
+        && sel.numberType in ['local', 'mobile', 'toll_free', 'otp_verification']
+        && sel.availabilityMode in ['demo_sandbox', 'live_supplier']
+        && sel.reservationId is string && sel.reservationId.size() >= 4 && sel.reservationId.size() <= 128 && sel.reservationId.matches('^[a-zA-Z0-9_\\-]+$')
+        && sel.demoPreviewIdentifier is string && sel.demoPreviewIdentifier.size() <= 64;
     }
 
     function isValidOrderRecord(data, orderId) {
@@ -856,6 +1094,8 @@ service cloud.firestore {
           'referralCode',
           'referrerUid',
           'referrerEmail',
+          'virtualNumberSelection',
+          'idempotencyKey',
           'createdAt',
           'updatedAt'
         ])
@@ -909,6 +1149,8 @@ service cloud.firestore {
         && (!('referralCode' in data) || (data.referralCode is string && data.referralCode.size() <= 40))
         && (!('referrerUid' in data) || (data.referrerUid is string && data.referrerUid.size() <= 128))
         && (!('referrerEmail' in data) || (data.referrerEmail is string && data.referrerEmail.size() <= 254))
+        && (!('virtualNumberSelection' in data) || isValidVirtualNumberSelection(data.virtualNumberSelection))
+        && (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() >= 4 && data.idempotencyKey.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1014,6 +1256,8 @@ service cloud.firestore {
         && incoming().resellerEarningsKobo == existing().resellerEarningsKobo
         && incoming().currency == existing().currency
         && incoming().environment == existing().environment
+        && (!('virtualNumberSelection' in existing()) ? !('virtualNumberSelection' in incoming()) : ('virtualNumberSelection' in incoming() && incoming().virtualNumberSelection == existing().virtualNumberSelection))
+        && (!('idempotencyKey' in existing()) ? !('idempotencyKey' in incoming()) : ('idempotencyKey' in incoming() && incoming().idempotencyKey == existing().idempotencyKey))
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && !(existing().orderStatus in ['failed', 'refunded'])
@@ -1919,6 +2163,91 @@ service cloud.firestore {
         );
 
       allow delete: if false;
+    }
+
+    function isValidVirtualNumberOffering(data, offeringId) {
+      return data.keys().hasAll([
+          'offeringId',
+          'supplierId',
+          'isoCode',
+          'countryName',
+          'serviceCode',
+          'numberType',
+          'availabilityStatus',
+          'supplierCostKobo',
+          'suggestedSellingPriceKobo',
+          'estimatedFulfilmentTime',
+          'isDemoData',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'offeringId',
+          'supplierId',
+          'isoCode',
+          'countryName',
+          'serviceCode',
+          'numberType',
+          'availabilityStatus',
+          'supplierCostKobo',
+          'suggestedSellingPriceKobo',
+          'estimatedFulfilmentTime',
+          'isDemoData',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(offeringId)
+        && data.offeringId == offeringId
+        && isValidId(data.supplierId)
+        && data.isoCode is string && data.isoCode.size() == 2 && data.isoCode.matches('^[A-Z]{2}$')
+        && data.countryName is string && data.countryName.size() >= 2 && data.countryName.size() <= 100
+        && data.serviceCode in ['whatsapp_business', 'telegram', 'sms_verification', 'voice_business', 'ecommerce_otp']
+        && data.numberType in ['local', 'mobile', 'toll_free', 'otp_verification']
+        && data.availabilityStatus in ['available', 'temporarily_unavailable', 'unsupported', 'supplier_integration_pending']
+        && data.supplierCostKobo is int && data.supplierCostKobo >= 100 && data.supplierCostKobo <= 1000000000
+        && data.suggestedSellingPriceKobo is int && data.suggestedSellingPriceKobo >= data.supplierCostKobo && data.suggestedSellingPriceKobo <= 1000000000
+        && data.estimatedFulfilmentTime is string && data.estimatedFulfilmentTime.size() >= 2 && data.estimatedFulfilmentTime.size() <= 64
+        && data.isDemoData is bool
+        && data.status in ['pending_approval', 'active', 'rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /virtualNumberOfferings/{offeringId} {
+      allow get: if isValidId(offeringId) && (
+        isAdmin() || (isVerified() && resource.data.supplierId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isVerified() && resource.data.supplierId == request.auth.uid);
+
+      allow create: if isVerified()
+        && isValidId(offeringId)
+        && isValidVirtualNumberOffering(incoming(), offeringId)
+        && incoming().supplierId == request.auth.uid
+        && incoming().status == 'pending_approval'
+        && exists(/databases/$(database)/documents/suppliers/$(request.auth.uid))
+        && get(/databases/$(database)/documents/suppliers/$(request.auth.uid)).data.approvalStatus == 'approved'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/virtualNumberOfferings/$(offeringId));
+
+      allow update: if isVerified()
+        && isValidId(offeringId)
+        && isValidVirtualNumberOffering(incoming(), offeringId)
+        && incoming().offeringId == existing().offeringId
+        && incoming().supplierId == existing().supplierId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().supplierId == request.auth.uid
+            && incoming().status == existing().status
+          )
+        );
+
+      allow delete: if isAdmin();
     }
   }
 }

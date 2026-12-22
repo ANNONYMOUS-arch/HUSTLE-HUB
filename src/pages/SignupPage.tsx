@@ -9,6 +9,7 @@ import {
 import { Alert, Badge, Button, Card, Input, Logo } from '../design-system';
 import {
   BillingPeriod,
+  calculateIntroMonthlyPricing,
   calculatePlanPricing,
   PLAN_DEFINITIONS,
   PlanId,
@@ -70,7 +71,8 @@ export function SignupPage() {
     if (!parsed) return null;
     const plan = PLAN_DEFINITIONS[parsed.planId];
     const calc = calculatePlanPricing(parsed.planId, parsed.billing);
-    return { parsed, plan, calc };
+    const intro = parsed.billing === 'monthly' ? calculateIntroMonthlyPricing(parsed.planId) : null;
+    return { parsed, plan, calc, intro };
   }, [search]);
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -213,12 +215,28 @@ export function SignupPage() {
                   Saved Plan Intent: {selectedPlanSummary.plan.name} (
                   {selectedPlanSummary.calc.durationLabel})
                 </span>
-                <span className="font-mono font-bold tabular-nums">
-                  {selectedPlanSummary.calc.formattedTotal}
-                </span>
+                {selectedPlanSummary.intro ? (
+                  <span className="flex items-center gap-1.5 font-mono tabular-nums">
+                    <span className="text-[#525866] line-through">
+                      {selectedPlanSummary.intro.formattedRegularMonthly}
+                    </span>
+                    <span className="font-bold text-[#0D0F12]">
+                      {selectedPlanSummary.intro.formattedFirstMonthTotal}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="font-mono font-bold tabular-nums">
+                    {selectedPlanSummary.calc.formattedTotal}
+                  </span>
+                )}
               </div>
+              {selectedPlanSummary.intro && (
+                <p className="font-semibold text-[#065F46]">
+                  15% off first month ({selectedPlanSummary.intro.formattedDiscount} off) for eligible new subscribers · {selectedPlanSummary.intro.renewalNote}
+                </p>
+              )}
               <p className="text-[#525866]">
-                Plan intent is saved to your profile without activating paid billing yet. You can adjust or review it inside the Store Setup Wizard.
+                Plan intent is saved to your profile without activating paid billing yet. Eligibility is verified server-side at checkout.
               </p>
             </div>
           )}

@@ -85,7 +85,130 @@ export const PROHIBITED_PRODUCT_KEYWORDS = [
   'residential botnet',
   'malware',
   'warez',
+  // M11 Phase 1: Betting, sportsbook, casino, and gambling prohibition
+  'betting',
+  'sportsbook',
+  'sports book',
+  'sports betting',
+  'casino',
+  'gambling',
+  'gamble',
+  'bookmaker',
+  'bookie',
+  'lottery',
+  'lotto',
+  'slot machine',
+  'online slots',
+  'video slots',
+  'roulette',
+  'blackjack',
+  'poker',
+  'jackpot',
+  'betting wallet',
+  'betting wallet funding',
+  'betting funding',
+  'betting deposit',
+  'betting top-up',
+  'betting topup',
+  'bet slip',
+  'betslip',
+  'wager',
+  'wagering',
+  'parlay',
+  'live bet',
+  'crash game',
+  'aviator bet',
+  'virtual bet',
+  'virtual sports',
+  'bet9ja',
+  'sportybet',
+  '1xbet',
+  'betway',
+  'betking',
+  'msport',
+  'nairabet',
+  'betpawa',
+  'merrybet',
+  'bangbet',
+  '22bet',
+  'melbet',
+  'stake.com',
+  'draftkings',
+  'fanduel',
 ] as const;
+
+const PROHIBITED_COLLAPSED_BRANDS = [
+  'bet9ja',
+  'sportybet',
+  '1xbet',
+  'betway',
+  'betking',
+  'msport',
+  'nairabet',
+  'betpawa',
+  'merrybet',
+  'bangbet',
+  '22bet',
+  'melbet',
+  'draftkings',
+  'fanduel',
+  'sportsbook',
+  'bettingwallet',
+  'sportsbetting',
+  'bookmaker',
+  'casinowallet',
+  'gamblingwallet',
+] as const;
+
+const PROHIBITED_REGEX_RULES: ReadonlyArray<{ pattern: RegExp; label: string }> = [
+  { pattern: /\bbots?\b/i, label: 'automated bot services' },
+  { pattern: /\bslots?\b/i, label: 'slots/gambling' },
+  { pattern: /\bbet(?:ting)?\s*(?:wallet|account|credit|voucher|top[\s-]*up|deposit|slip|odds)\b/i, label: 'betting wallet/funding' },
+  { pattern: /\bfund(?:ing)?\s+(?:a\s+|your\s+)?(?:bet(?:ting)?|casino|sports?book|gambling)\b/i, label: 'betting/casino funding' },
+  { pattern: /\b(?:online|live|real[\s-]*money|virtual)\s+(?:bet(?:s|ting)?|casino|gambling|slots?)\b/i, label: 'online betting/casino' },
+  { pattern: /\bsports?\s*bet(?:s|ting)?\b/i, label: 'sports betting' },
+  { pattern: /\bplace\s+(?:a\s+)?bets?\b/i, label: 'bet placement' },
+  { pattern: /\b(?:betting|match|live)\s+odds\b/i, label: 'betting odds' },
+  { pattern: /\b1\s*x\s*bet\b/i, label: '1xBet' },
+];
+
+function normalizeComplianceText(raw: string): string {
+  return raw
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s.+-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function foldLeetspeak(text: string): string {
+  return text
+    .replace(/0/g, 'o')
+    .replace(/3/g, 'e')
+    .replace(/4/g, 'a')
+    .replace(/5/g, 's')
+    .replace(/7/g, 't')
+    .replace(/@/g, 'a')
+    .replace(/\$/g, 's');
+}
+
+function flattenComplianceMetadata(metadata: unknown): string {
+  if (metadata === null || metadata === undefined) return '';
+  if (typeof metadata === 'string' || typeof metadata === 'number' || typeof metadata === 'boolean') {
+    return String(metadata);
+  }
+  if (Array.isArray(metadata)) {
+    return metadata.map((item) => flattenComplianceMetadata(item)).join(' ');
+  }
+  if (typeof metadata === 'object') {
+    return Object.entries(metadata as Record<string, unknown>)
+      .map(([k, v]) => `${k} ${flattenComplianceMetadata(v)}`)
+      .join(' ');
+  }
+  return '';
+}
 
 export function accessTierToEligibility(tier: AccessTier): SubscriptionEligibility {
   return tier === 'Starter & Pro' ? 'starter_and_pro' : 'pro_only';
@@ -103,29 +226,59 @@ export function validateProductCompliance(input: {
   name: string;
   description: string;
   category: string;
+  metadata?: unknown;
 }): { valid: boolean; reason?: string } {
+  const categoryNormalized = normalizeComplianceText(input.category);
+  const metadataText = flattenComplianceMetadata(input.metadata);
+  const rawCombined = `${input.name} ${input.description} ${categoryNormalized} ${metadataText}`;
+  const normalized = normalizeComplianceText(rawCombined);
+  const leetNormalized = foldLeetspeak(normalized);
+  // Keep digits for brands like 1xbet / bet9ja / 22bet while stripping separators (e.g., b.e.t.9.j.a -> bet9ja)
+  const collapsed = normalized.replace(/[^a-z0-9]/g, '');
+  const leetCollapsed = foldLeetspeak(collapsed);
+  // Also preserve "1" in 1xbet while folding l/i -> 1 variants inside brand checks via regex below
+  const oneFoldedCollapsed = collapsed.replace(/[il]/g, '1');
+
+  // Check category & content against prohibited keywords first so betting category submissions get explicit policy rejection
+  for (const kw of PROHIBITED_PRODUCT_KEYWORDS) {
+    if (normalized.includes(kw) || leetNormalized.includes(kw)) {
+      return {
+        valid: false,
+        reason: `Listing rejected by catalog policy: prohibited term "${kw}" detected. Only legitimate authorised digital services are permitted (betting, sportsbook, casino, and gambling products are prohibited).`,
+      };
+    }
+  }
+
+  for (const brand of PROHIBITED_COLLAPSED_BRANDS) {
+    const brandLeet = foldLeetspeak(brand);
+    if (
+      collapsed.includes(brand) ||
+      leetCollapsed.includes(brandLeet) ||
+      (brand === '1xbet' && oneFoldedCollapsed.includes('1xbet'))
+    ) {
+      return {
+        valid: false,
+        reason: `Listing rejected by catalog policy: prohibited betting/gambling term "${brand}" detected. Only legitimate authorised digital services are permitted.`,
+      };
+    }
+  }
+
+  for (const rule of PROHIBITED_REGEX_RULES) {
+    if (rule.pattern.test(normalized) || rule.pattern.test(leetNormalized)) {
+      return {
+        valid: false,
+        reason: `Listing rejected by catalog policy: ${rule.label} are prohibited. Only legitimate authorised digital services are permitted.`,
+      };
+    }
+  }
+
   if (!ALLOWED_PRODUCT_CATEGORIES.has(input.category)) {
     return {
       valid: false,
       reason: `Unsupported category "${input.category}". Choose one of the 8 approved HUSTLE HUB digital product categories.`,
     };
   }
-  const combined = `${input.name} ${input.description}`.toLowerCase();
-  for (const kw of PROHIBITED_PRODUCT_KEYWORDS) {
-    if (combined.includes(kw)) {
-      return {
-        valid: false,
-        reason: `Listing rejected by catalog policy: prohibited term "${kw}" detected. Only legitimate authorised digital services are permitted.`,
-      };
-    }
-  }
-  if (/\bbots?\b/i.test(combined)) {
-    return {
-      valid: false,
-      reason:
-        'Listing rejected by catalog policy: automated bot services are prohibited. Only legitimate authorised digital services are permitted.',
-    };
-  }
+
   return { valid: true };
 }
 

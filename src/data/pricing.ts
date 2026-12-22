@@ -36,6 +36,25 @@ export interface CalculatedPlanPricing {
 
 export const STARTER_MONTHLY_PRICE_NAIRA = 5000;
 export const PRO_MONTHLY_PRICE_NAIRA = 18000;
+export const INTRO_MONTHLY_PROMO_CODE = 'FIRST_MONTH_15';
+export const INTRO_MONTHLY_DISCOUNT_PERCENT = 15;
+export const INTRO_MONTHLY_DISCOUNT_BPS = 1500;
+
+export interface IntroMonthlyPricing {
+  planId: PlanId;
+  promoCode: typeof INTRO_MONTHLY_PROMO_CODE;
+  discountPercent: number;
+  regularMonthlyNaira: number;
+  discountNaira: number;
+  firstMonthTotalNaira: number;
+  renewalMonthlyNaira: number;
+  formattedRegularMonthly: string;
+  formattedDiscount: string;
+  formattedFirstMonthTotal: string;
+  formattedRenewalMonthly: string;
+  savingsBadge: string;
+  renewalNote: string;
+}
 
 export const BILLING_PERIOD_OPTIONS: BillingPeriodOption[] = [
   {
@@ -163,3 +182,29 @@ export function calculatePlanPricing(
     savingsNote: `2 Months Free (Save ${formatNairaCurrency(savings)})`,
   };
 }
+
+export function calculateIntroMonthlyPricing(planId: PlanId): IntroMonthlyPricing {
+  const regularMonthlyNaira = PLAN_DEFINITIONS[planId].monthlyPriceNaira;
+  const regularKobo = regularMonthlyNaira * 100;
+  const discountKobo = Math.trunc((regularKobo * INTRO_MONTHLY_DISCOUNT_BPS) / 10000);
+  const firstMonthKobo = regularKobo - discountKobo;
+  const discountNaira = discountKobo / 100;
+  const firstMonthTotalNaira = firstMonthKobo / 100;
+
+  return {
+    planId,
+    promoCode: INTRO_MONTHLY_PROMO_CODE,
+    discountPercent: INTRO_MONTHLY_DISCOUNT_PERCENT,
+    regularMonthlyNaira,
+    discountNaira,
+    firstMonthTotalNaira,
+    renewalMonthlyNaira: regularMonthlyNaira,
+    formattedRegularMonthly: formatNairaCurrency(regularMonthlyNaira),
+    formattedDiscount: formatNairaCurrency(discountNaira),
+    formattedFirstMonthTotal: formatNairaCurrency(firstMonthTotalNaira),
+    formattedRenewalMonthly: formatNairaCurrency(regularMonthlyNaira),
+    savingsBadge: `Save ${INTRO_MONTHLY_DISCOUNT_PERCENT}% (${formatNairaCurrency(discountNaira)} off)`,
+    renewalNote: `Renews at ${formatNairaCurrency(regularMonthlyNaira)}/month`,
+  };
+}
+

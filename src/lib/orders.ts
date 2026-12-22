@@ -104,6 +104,18 @@ export function getOrderFeeBreakdownKobo(
   };
 }
 
+export interface VirtualNumberOrderSelection {
+  isoCode: string;
+  countryName: string;
+  dialCode: string;
+  serviceCode: 'whatsapp_business' | 'telegram' | 'sms_verification' | 'voice_business' | 'ecommerce_otp';
+  serviceLabel: string;
+  numberType: 'local' | 'mobile' | 'toll_free' | 'otp_verification';
+  availabilityMode: 'demo_sandbox' | 'live_supplier';
+  reservationId: string;
+  demoPreviewIdentifier: string;
+}
+
 export interface OrderRecord extends OrderFinancialSnapshotKobo {
   orderId: string;
   storeId: string;
@@ -129,6 +141,8 @@ export interface OrderRecord extends OrderFinancialSnapshotKobo {
   referralCode?: string;
   referrerUid?: string;
   referrerEmail?: string;
+  virtualNumberSelection?: VirtualNumberOrderSelection;
+  idempotencyKey?: string;
   environment: 'sandbox';
   isDemoOrder: boolean;
   createdAt?: string;

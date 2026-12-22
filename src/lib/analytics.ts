@@ -22,8 +22,10 @@ import { getOrderFeeBreakdownKobo, type OrderRecord } from './orders.ts';
 import {
   calculateSmartProfitOptionAKobo,
   DEFAULT_OPTION_A_PLATFORM_FEE_BPS,
+  evaluateMultiPriceScenariosKobo,
   findBreakEvenSellingPriceKobo,
   findTargetMarginSellingPriceKobo,
+  type SellingPriceScenarioPoint,
   type SmartProfitOptionAKoboResult,
 } from './profitEngine.ts';
 import type { StoreDraftState } from './storeWizard.ts';
@@ -266,6 +268,13 @@ export interface BusinessAnalyticsReport {
   feePolicyNotice: string;
 }
 
+export type SmartProfitTrendGranularity = 'daily' | 'weekly' | 'monthly';
+
+export type SmartProfitInsightSourceType =
+  | 'verified_actual'
+  | 'sandbox_estimate'
+  | 'rule_suggestion';
+
 export interface SellingPriceRecommendationRow {
   productId: string;
   productName: string;
@@ -278,6 +287,10 @@ export interface SellingPriceRecommendationRow {
   recommended15PercentKobo: number;
   recommended25PercentKobo: number;
   recommended35PercentKobo: number;
+  marketPriceKobo: null;
+  marketPriceStatus: 'not_connected';
+  marketPriceNote: string;
+  scenarios: SellingPriceScenarioPoint[];
   currentEvaluation: SmartProfitOptionAKoboResult;
   underpricedAlert: boolean;
 }
@@ -285,8 +298,50 @@ export interface SellingPriceRecommendationRow {
 export interface SmartProfitInsight {
   id: string;
   severity: 'info' | 'positive' | 'warning';
+  sourceType: SmartProfitInsightSourceType;
+  category: 'pricing' | 'profitability' | 'retention' | 'reconciliation' | 'operations';
+  metricBasis: string;
   title: string;
   detail: string;
+}
+
+export interface SmartProfitTrendPoint {
+  bucketKey: string;
+  label: string;
+  revenueKobo: number;
+  netProfitKobo: number;
+  grossResellerMarginKobo: number;
+  platformFeesKobo: number;
+  gatewayFeesKobo: number;
+  revenueNaira: number;
+  netProfitNaira: number;
+  paidOrders: number;
+  unitsSold: number;
+  refundedOrders: number;
+}
+
+export interface SmartProfitProductDemandRow {
+  productId: string;
+  productName: string;
+  category: string;
+  unitsSold: number;
+  paidOrders: number;
+  revenueKobo: number;
+  revenueSharePercent: number;
+  isDemoData: boolean;
+}
+
+export interface SmartProfitPeriodComparison {
+  hasPreviousWindow: boolean;
+  previousLabel: string;
+  previousRevenueKobo: number;
+  currentRevenueKobo: number;
+  revenueDeltaPercent: number | null;
+  previousNetProfitKobo: number;
+  currentNetProfitKobo: number;
+  netProfitDeltaPercent: number | null;
+  previousPaidOrders: number;
+  currentPaidOrders: number;
 }
 
 export interface SmartProfitEngineReport {
@@ -297,9 +352,41 @@ export interface SmartProfitEngineReport {
     ledgerSummary: ResellerWalletSummaryKobo;
     reconciledFromLedger: boolean;
     reconciliation: ResellerLedgerReconciliationReport;
+    additionalCostSettings: {
+      otherCostPerOrderKobo: number;
+      otherCostPerUnitKobo: number;
+    };
+    additionalPromoOrCustomCostsKobo: number;
+    qualifiedReferralRewardsKobo: number;
+    adjustedNetProfitKobo: number;
   };
   defaultSimulation: SmartProfitOptionAKoboResult;
   priceRecommendations: SellingPriceRecommendationRow[];
+  productProfitability: {
+    hasInsufficientData: boolean;
+    soldProductCount: number;
+    highestNetProfit: ProductPerformanceRow[];
+    highestRevenue: ProductPerformanceRow[];
+    lowestMargin: ProductPerformanceRow[];
+    highRefundRisk: ProductPerformanceRow[];
+    needsPriceAdjustment: SellingPriceRecommendationRow[];
+    weakOrNegativeProfitability: ProductPerformanceRow[];
+  };
+  trendAnalysis: {
+    granularity: SmartProfitTrendGranularity;
+    series: SmartProfitTrendPoint[];
+    productDemand: SmartProfitProductDemandRow[];
+    customerPatterns: {
+      uniqueBuyers: number;
+      newBuyers: number;
+      returningBuyers: number;
+      repeatPurchaseRatePercent: number;
+      averageOrderValueKobo: number;
+      averageOrdersPerBuyer: number;
+      returningRevenueSharePercent: number;
+    };
+    periodComparison: SmartProfitPeriodComparison;
+  };
   insights: SmartProfitInsight[];
   methodologyNote: string;
 }
@@ -1183,17 +1270,128 @@ export function buildBusinessAnalyticsReport(params: {
   };
 }
 
+function toIsoWeekBucket(dateKey: string): { bucketKey: string; label: string } {
+  const parts = dateKey.split('-');
+  if (parts.length !== 3) return { bucketKey: dateKey, label: dateKey };
+  const utc = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+  if (!Number.isFinite(utc.getTime())) return { bucketKey: dateKey, label: dateKey };
+  const dayNum = utc.getUTCDay() || 7;
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+  const weekStr = String(weekNo).padStart(2, '0');
+  const key = `${utc.getUTCFullYear()}-W${weekStr}`;
+  return { bucketKey: key, label: `W${weekStr} ${utc.getUTCFullYear()}` };
+}
+
+function toMonthBucket(dateKey: string): { bucketKey: string; label: string } {
+  if (!/^\d{4}-\d{2}/.test(dateKey)) return { bucketKey: dateKey, label: dateKey };
+  const monthKey = dateKey.slice(0, 7);
+  const [yr, mo] = monthKey.split('-');
+  const d = new Date(Date.UTC(Number(yr), Number(mo) - 1, 1));
+  const label = d.toLocaleDateString('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+  return { bucketKey: monthKey, label };
+}
+
+function buildSmartProfitTrendSeries(
+  orders: OrderRecord[],
+  dateRange: ResolvedAnalyticsDateRange,
+  granularity: SmartProfitTrendGranularity,
+): SmartProfitTrendPoint[] {
+  const dailyPoints = buildTimeSeriesPoints(orders, dateRange);
+  const dailyUnitsByDate = new Map<string, number>();
+  for (const ord of orders) {
+    if (!isPaidActiveOrder(ord)) continue;
+    const ts = getOrderTimestampMs(ord);
+    const key = ts !== null ? toUtcDateKey(ts) : 'Unknown';
+    dailyUnitsByDate.set(
+      key,
+      (dailyUnitsByDate.get(key) ?? 0) + Math.max(0, Math.trunc(ord.quantity || 0)),
+    );
+  }
+
+  if (granularity === 'daily') {
+    return dailyPoints.map((pt) => ({
+      bucketKey: pt.dateKey,
+      label: pt.label,
+      revenueKobo: pt.revenueKobo,
+      netProfitKobo: pt.netProfitKobo,
+      grossResellerMarginKobo: pt.grossResellerMarginKobo,
+      platformFeesKobo: pt.platformFeesKobo,
+      gatewayFeesKobo: pt.gatewayFeesKobo,
+      revenueNaira: pt.revenueNaira,
+      netProfitNaira: pt.netProfitNaira,
+      paidOrders: pt.paidOrders,
+      unitsSold: dailyUnitsByDate.get(pt.dateKey) ?? 0,
+      refundedOrders: pt.refundedOrders,
+    }));
+  }
+
+  const agg = new Map<string, SmartProfitTrendPoint>();
+  for (const pt of dailyPoints) {
+    const resolved =
+      pt.dateKey === 'Unknown'
+        ? { bucketKey: 'Unknown', label: 'Unknown' }
+        : granularity === 'weekly'
+          ? toIsoWeekBucket(pt.dateKey)
+          : toMonthBucket(pt.dateKey);
+    const prev = agg.get(resolved.bucketKey) ?? {
+      bucketKey: resolved.bucketKey,
+      label: resolved.label,
+      revenueKobo: 0,
+      netProfitKobo: 0,
+      grossResellerMarginKobo: 0,
+      platformFeesKobo: 0,
+      gatewayFeesKobo: 0,
+      revenueNaira: 0,
+      netProfitNaira: 0,
+      paidOrders: 0,
+      unitsSold: 0,
+      refundedOrders: 0,
+    };
+    prev.revenueKobo += pt.revenueKobo;
+    prev.netProfitKobo += pt.netProfitKobo;
+    prev.grossResellerMarginKobo += pt.grossResellerMarginKobo;
+    prev.platformFeesKobo += pt.platformFeesKobo;
+    prev.gatewayFeesKobo += pt.gatewayFeesKobo;
+    prev.paidOrders += pt.paidOrders;
+    prev.unitsSold += dailyUnitsByDate.get(pt.dateKey) ?? 0;
+    prev.refundedOrders += pt.refundedOrders;
+    prev.revenueNaira = koboToNairaRounded(prev.revenueKobo);
+    prev.netProfitNaira = koboToNairaRounded(prev.netProfitKobo);
+    agg.set(resolved.bucketKey, prev);
+  }
+
+  return Array.from(agg.values()).sort((a, b) => a.bucketKey.localeCompare(b.bucketKey));
+}
+
+function computeDeltaPercent(current: number, previous: number): number | null {
+  if (previous === 0) {
+    return current === 0 ? 0 : null;
+  }
+  return Math.round(((current - previous) / Math.abs(previous)) * 1000) / 10;
+}
+
 export function buildSmartProfitEngineReport(params: {
   resellerId?: string;
   orders: OrderRecord[];
   ledgerTransactions: LedgerTransactionRecord[];
   withdrawals?: LedgerReconciliationWithdrawalInput[];
+  referrals?: ReferralRecord[];
+  customerOverrides?: CustomerOverrideRecord[];
   catalog: CatalogProduct[];
   planId: PlanId;
   storeDraft?: Pick<StoreDraftState, 'defaultMarkupPercent' | 'productPriceOverrides'> | null;
   filters?: AnalyticsFilterInput;
+  otherCostPerOrderKobo?: number;
+  otherCostPerUnitKobo?: number;
+  trendGranularity?: SmartProfitTrendGranularity;
 }): SmartProfitEngineReport {
   const withdrawals = params.withdrawals ?? [];
+  const otherCostPerOrderKobo = Math.max(0, Math.trunc(params.otherCostPerOrderKobo ?? 0));
+  const otherCostPerUnitKobo = Math.max(0, Math.trunc(params.otherCostPerUnitKobo ?? 0));
+  const trendGranularity: SmartProfitTrendGranularity = params.trendGranularity ?? 'daily';
+
   const effectiveResellerId =
     params.resellerId ||
     params.orders[0]?.resellerId ||
@@ -1210,11 +1408,19 @@ export function buildSmartProfitEngineReport(params: {
   const scopedWithdrawals = effectiveResellerId
     ? withdrawals.filter((w) => w.resellerId === effectiveResellerId)
     : withdrawals;
+  const scopedReferrals = effectiveResellerId
+    ? (params.referrals ?? []).filter((r) => r.resellerId === effectiveResellerId)
+    : (params.referrals ?? []);
+  const scopedCustomerOverrides = effectiveResellerId
+    ? (params.customerOverrides ?? []).filter((c) => c.resellerId === effectiveResellerId)
+    : (params.customerOverrides ?? []);
 
   const analytics = buildBusinessAnalyticsReport({
     resellerId: effectiveResellerId || undefined,
     orders: scopedOrders,
     catalog: params.catalog,
+    referrals: scopedReferrals,
+    customerOverrides: scopedCustomerOverrides,
     filters: params.filters,
   });
   const ledgerSummary = computeWalletSummaryFromLedger(scopedLedgerTxs);
@@ -1224,6 +1430,17 @@ export function buildSmartProfitEngineReport(params: {
     transactions: scopedLedgerTxs,
     withdrawals: scopedWithdrawals,
   });
+
+  // Distinct M10 A1 calculations: never double-count platformFee, gatewayFee, or supplierCost
+  const additionalPromoOrCustomCostsKobo =
+    otherCostPerOrderKobo * analytics.kpis.paidOrdersCount +
+    otherCostPerUnitKobo * analytics.kpis.totalUnitsSold;
+  const qualifiedReferralRewardsKobo =
+    analytics.marketingAnalytics.referralsSummary.netQualifiedRewardsKobo;
+  const adjustedNetProfitKobo =
+    analytics.kpis.netProfitKobo -
+    additionalPromoOrCustomCostsKobo -
+    qualifiedReferralRewardsKobo;
 
   const markupPercent = params.storeDraft?.defaultMarkupPercent ?? 50;
   const overrides = params.storeDraft?.productPriceOverrides ?? {};
@@ -1252,18 +1469,24 @@ export function buildSmartProfitEngineReport(params: {
       targetNetMarginPercent: 15,
       unitsPerOrder: 1,
       platformFeeRateBps: bps,
+      otherCostPerOrderKobo,
+      otherCostPerUnitKobo,
     });
     const recommended25PercentKobo = findTargetMarginSellingPriceKobo({
       unitCostKobo: prod.supplierCostKobo,
       targetNetMarginPercent: 25,
       unitsPerOrder: 1,
       platformFeeRateBps: bps,
+      otherCostPerOrderKobo,
+      otherCostPerUnitKobo,
     });
     const recommended35PercentKobo = findTargetMarginSellingPriceKobo({
       unitCostKobo: prod.supplierCostKobo,
       targetNetMarginPercent: 35,
       unitsPerOrder: 1,
       platformFeeRateBps: bps,
+      otherCostPerOrderKobo,
+      otherCostPerUnitKobo,
     });
     const currentEvaluation = calculateSmartProfitOptionAKobo({
       unitCostKobo: prod.supplierCostKobo,
@@ -1271,6 +1494,23 @@ export function buildSmartProfitEngineReport(params: {
       monthlyUnits: 20,
       unitsPerOrder: 1,
       platformFeeRateBps: bps,
+      otherCostPerOrderKobo,
+      otherCostPerUnitKobo,
+    });
+
+    const scenarios = evaluateMultiPriceScenariosKobo({
+      unitCostKobo: prod.supplierCostKobo,
+      candidatePrices: [
+        { label: 'Option A Break-Even', targetMarginPercent: 0, unitSellingPriceKobo: breakEvenPriceKobo },
+        { label: 'Current Store Price', targetMarginPercent: null, unitSellingPriceKobo: currentSellingPriceKobo },
+        { label: '15% Net Target', targetMarginPercent: 15, unitSellingPriceKobo: recommended15PercentKobo },
+        { label: '25% Net Target', targetMarginPercent: 25, unitSellingPriceKobo: recommended25PercentKobo },
+        { label: '35% Net Target', targetMarginPercent: 35, unitSellingPriceKobo: recommended35PercentKobo },
+      ],
+      unitsPerOrder: 1,
+      platformFeeRateBps: bps,
+      otherCostPerOrderKobo,
+      otherCostPerUnitKobo,
     });
 
     return {
@@ -1285,18 +1525,154 @@ export function buildSmartProfitEngineReport(params: {
       recommended15PercentKobo,
       recommended25PercentKobo,
       recommended35PercentKobo,
+      marketPriceKobo: null,
+      marketPriceStatus: 'not_connected',
+      marketPriceNote:
+        'Verified market price unavailable: no external market-price feed is connected.',
+      scenarios,
       currentEvaluation,
       underpricedAlert: !currentEvaluation.isViable || currentSellingPriceKobo < breakEvenPriceKobo,
     };
   });
 
-  // Rule-based deterministic insights (never fabricated AI claims)
+  // A3. Product Profitability Rankings from actual persisted order performance
+  const soldProducts = analytics.productPerformance.filter((p) => p.paidOrders > 0);
+  const highestNetProfit = [...soldProducts]
+    .sort((a, b) => b.netProfitKobo - a.netProfitKobo || b.grossRevenueKobo - a.grossRevenueKobo)
+    .slice(0, 6);
+  const highestRevenue = [...soldProducts]
+    .sort((a, b) => b.grossRevenueKobo - a.grossRevenueKobo || b.unitsSold - a.unitsSold)
+    .slice(0, 6);
+  const lowestMargin = [...soldProducts]
+    .sort((a, b) => a.marginPercent - b.marginPercent || a.netProfitKobo - b.netProfitKobo)
+    .slice(0, 6);
+  const highRefundRisk = analytics.productPerformance
+    .filter((p) => p.refundedOrders > 0 && p.refundRatePercent >= 10)
+    .sort((a, b) => b.refundRatePercent - a.refundRatePercent || b.refundedOrders - a.refundedOrders)
+    .slice(0, 6);
+  const weakOrNegativeProfitability = soldProducts
+    .filter((p) => p.netProfitKobo <= 0 || p.marginPercent < 12)
+    .sort((a, b) => a.marginPercent - b.marginPercent || a.netProfitKobo - b.netProfitKobo)
+    .slice(0, 6);
+  const lowMarginProductIds = new Set(weakOrNegativeProfitability.map((p) => p.productId));
+  const needsPriceAdjustment = priceRecommendations.filter(
+    (r) =>
+      r.underpricedAlert ||
+      r.currentEvaluation.netMarginPercent < 12 ||
+      lowMarginProductIds.has(r.productId),
+  );
+
+  // A4. Trend Series, Product Demand & Customer Purchasing Patterns
+  const selectedCategory = params.filters?.category?.trim() || 'All';
+  const selectedTier: AnalyticsTierFilter = params.filters?.tier ?? 'all';
+  const filteredOrders = filterOrdersForAnalytics(
+    scopedOrders,
+    analytics.dateRange,
+    selectedCategory,
+    selectedTier,
+  );
+  const trendSeries = buildSmartProfitTrendSeries(
+    filteredOrders,
+    analytics.dateRange,
+    trendGranularity,
+  );
+
+  const productDemand: SmartProfitProductDemandRow[] = [...soldProducts]
+    .sort((a, b) => b.unitsSold - a.unitsSold || b.grossRevenueKobo - a.grossRevenueKobo)
+    .slice(0, 8)
+    .map((p) => ({
+      productId: p.productId,
+      productName: p.productName,
+      category: p.category,
+      unitsSold: p.unitsSold,
+      paidOrders: p.paidOrders,
+      revenueKobo: p.grossRevenueKobo,
+      revenueSharePercent: roundPercent(p.grossRevenueKobo, analytics.kpis.grossPaidRevenueKobo),
+      isDemoData: p.isDemoData,
+    }));
+
+  const returningPoint = analytics.charts.customerSplitSeries.find(
+    (c) => c.segment === 'Returning Customers',
+  );
+  const returningRevenueKobo = returningPoint?.revenueKobo ?? 0;
+  const customerPatterns = {
+    uniqueBuyers: analytics.customerAnalytics.uniqueBuyers,
+    newBuyers: analytics.customerAnalytics.newBuyers,
+    returningBuyers: analytics.customerAnalytics.returningBuyers,
+    repeatPurchaseRatePercent: analytics.customerAnalytics.repeatPurchaseRatePercent,
+    averageOrderValueKobo: analytics.kpis.averageOrderValueKobo,
+    averageOrdersPerBuyer:
+      analytics.customerAnalytics.uniqueBuyers > 0
+        ? Math.round((analytics.kpis.paidOrdersCount / analytics.customerAnalytics.uniqueBuyers) * 10) / 10
+        : 0,
+    returningRevenueSharePercent: roundPercent(
+      returningRevenueKobo,
+      analytics.kpis.grossPaidRevenueKobo,
+    ),
+  };
+
+  // Period-over-period comparison (for bounded date windows)
+  let periodComparison: SmartProfitPeriodComparison = {
+    hasPreviousWindow: false,
+    previousLabel: 'No prior comparison (All Time selected)',
+    previousRevenueKobo: 0,
+    currentRevenueKobo: analytics.kpis.grossPaidRevenueKobo,
+    revenueDeltaPercent: null,
+    previousNetProfitKobo: 0,
+    currentNetProfitKobo: analytics.kpis.netProfitKobo,
+    netProfitDeltaPercent: null,
+    previousPaidOrders: 0,
+    currentPaidOrders: analytics.kpis.paidOrdersCount,
+  };
+  if (analytics.dateRange.startMs !== null && analytics.dateRange.endMs !== null) {
+    const spanMs = Math.max(86_400_000, analytics.dateRange.endMs - analytics.dateRange.startMs + 1);
+    const prevEndMs = analytics.dateRange.startMs - 1;
+    const prevStartMs = prevEndMs - spanMs + 1;
+    const prevRange: ResolvedAnalyticsDateRange = {
+      preset: 'custom',
+      startIso: toUtcDateKey(prevStartMs),
+      endIso: toUtcDateKey(prevEndMs),
+      startMs: prevStartMs,
+      endMs: prevEndMs,
+      label: `${toUtcDateKey(prevStartMs)} to ${toUtcDateKey(prevEndMs)}`,
+    };
+    const prevFilteredOrders = filterOrdersForAnalytics(
+      scopedOrders,
+      prevRange,
+      selectedCategory,
+      selectedTier,
+    );
+    const prevKpis = computeAnalyticsKpis(prevFilteredOrders);
+    periodComparison = {
+      hasPreviousWindow: true,
+      previousLabel: prevRange.label,
+      previousRevenueKobo: prevKpis.grossPaidRevenueKobo,
+      currentRevenueKobo: analytics.kpis.grossPaidRevenueKobo,
+      revenueDeltaPercent: computeDeltaPercent(
+        analytics.kpis.grossPaidRevenueKobo,
+        prevKpis.grossPaidRevenueKobo,
+      ),
+      previousNetProfitKobo: prevKpis.netProfitKobo,
+      currentNetProfitKobo: analytics.kpis.netProfitKobo,
+      netProfitDeltaPercent: computeDeltaPercent(
+        analytics.kpis.netProfitKobo,
+        prevKpis.netProfitKobo,
+      ),
+      previousPaidOrders: prevKpis.paidOrdersCount,
+      currentPaidOrders: analytics.kpis.paidOrdersCount,
+    };
+  }
+
+  // A5. Deterministic insights with explicit provenance tags (verified_actual | sandbox_estimate | rule_suggestion)
   const insights: SmartProfitInsight[] = [];
   if (!reconciliation.reconciled) {
     const firstErr = reconciliation.discrepancies.find((d) => d.severity === 'error');
     insights.push({
       id: 'ledger-reconciliation-discrepancy',
       severity: 'warning',
+      sourceType: 'verified_actual',
+      category: 'reconciliation',
+      metricBasis: `${reconciliation.errorCount} ledger mismatch error(s)`,
       title: `Ledger reconciliation detected ${reconciliation.errorCount} discrepancy error(s)`,
       detail:
         firstErr?.message ??
@@ -1309,6 +1685,9 @@ export function buildSmartProfitEngineReport(params: {
     insights.push({
       id: 'underpriced-catalog-skus',
       severity: 'warning',
+      sourceType: 'rule_suggestion',
+      category: 'pricing',
+      metricBasis: `${underpriced.length} SKU(s) below Option A break-even`,
       title: `${underpriced.length} catalog item(s) fail Option A break-even at current pricing`,
       detail: `${underpriced.map((u) => u.productName).slice(0, 3).join(', ')} will be blocked at checkout (422 INSUFFICIENT_SELLING_MARGIN) until markup or price override clears wholesale cost + 2.5% platform fee + estimated Paystack fee.`,
     });
@@ -1318,19 +1697,54 @@ export function buildSmartProfitEngineReport(params: {
     insights.push({
       id: 'no-paid-orders-yet',
       severity: 'info',
+      sourceType: 'verified_actual',
+      category: 'operations',
+      metricBasis: '0 paid orders in selected UTC window',
       title: 'No verified paid orders recorded in this period',
       detail:
         'Actual Profit figures reflect ₦0 until sandbox or verified customer orders settle. Use the Option A Simulator and Selling Price Recommendations below to benchmark margins before selling.',
     });
   } else {
-    const soldRows = analytics.productPerformance.filter((p) => p.paidOrders > 0);
-    if (soldRows.length > 0) {
-      const top = soldRows[0];
+    if (highestNetProfit.length > 0) {
+      const top = highestNetProfit[0];
       insights.push({
         id: 'top-earner-sku',
         severity: 'positive',
+        sourceType: 'verified_actual',
+        category: 'profitability',
+        metricBasis: `${top.unitsSold} sold unit(s) · ${top.marginPercent}% net margin`,
         title: `Top net profit contributor: ${top.productName}`,
-        detail: `Generated ₦${(top.netProfitKobo / 100).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} net margin (${top.marginPercent}% net margin) across ${top.unitsSold} sold unit(s) after wholesale cost and fees.`,
+        detail: `Generated ₦${(top.netProfitKobo / 100).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} net margin (${top.marginPercent}% net margin) across ${top.unitsSold} sold unit(s) after wholesale cost and Option A fees.`,
+      });
+    }
+
+    if (weakOrNegativeProfitability.length > 0) {
+      const weak = weakOrNegativeProfitability[0];
+      insights.push({
+        id: 'weak-margin-sku-reprice',
+        severity: 'warning',
+        sourceType: 'rule_suggestion',
+        category: 'pricing',
+        metricBasis: `${weak.marginPercent}% actual net margin (< 12% threshold)`,
+        title: `Repricing recommended for low-margin SKU: ${weak.productName}`,
+        detail: `Actual net margin is ${weak.marginPercent}% across ${weak.paidOrders} paid order(s). Consider lifting selling price toward the 15%–25% Option A target schedule to widen net earnings buffer.`,
+      });
+    }
+
+    if (
+      periodComparison.hasPreviousWindow &&
+      periodComparison.previousRevenueKobo > 0 &&
+      periodComparison.revenueDeltaPercent !== null &&
+      periodComparison.revenueDeltaPercent <= -15
+    ) {
+      insights.push({
+        id: 'period-revenue-decline',
+        severity: 'warning',
+        sourceType: 'verified_actual',
+        category: 'profitability',
+        metricBasis: `${periodComparison.revenueDeltaPercent}% vs ${periodComparison.previousLabel}`,
+        title: `Period revenue declined ${Math.abs(periodComparison.revenueDeltaPercent)}% vs prior window`,
+        detail: `Paid revenue moved from ₦${(periodComparison.previousRevenueKobo / 100).toLocaleString('en-NG')} in ${periodComparison.previousLabel} to ₦${(periodComparison.currentRevenueKobo / 100).toLocaleString('en-NG')}.`,
       });
     }
 
@@ -1338,6 +1752,9 @@ export function buildSmartProfitEngineReport(params: {
       insights.push({
         id: 'elevated-refund-rate',
         severity: 'warning',
+        sourceType: 'verified_actual',
+        category: 'operations',
+        metricBasis: `${analytics.kpis.refundRatePercent}% refund rate`,
         title: `Refund rate is ${analytics.kpis.refundRatePercent}% in selected period`,
         detail: `${analytics.kpis.refundedOrdersCount} order(s) were refunded and excluded from net earnings. Review fulfilment SLAs on affected categories.`,
       });
@@ -1351,9 +1768,24 @@ export function buildSmartProfitEngineReport(params: {
       insights.push({
         id: 'gateway-fee-drag',
         severity: 'info',
+        sourceType: 'sandbox_estimate',
+        category: 'pricing',
+        metricBasis: `${lowTicketGatewayShare}% est. Paystack fee share`,
         title: `Estimated Paystack gateway fees represent ${lowTicketGatewayShare}% of gross revenue`,
         detail:
           'Orders between ₦2,500 and ₦10,000 absorb the ₦100 fixed Paystack component. Encouraging multi-unit bundles reduces per-unit gateway fee drag.',
+      });
+    }
+
+    if (customerPatterns.uniqueBuyers >= 2 && customerPatterns.repeatPurchaseRatePercent < 25) {
+      insights.push({
+        id: 'retention-opportunity',
+        severity: 'info',
+        sourceType: 'rule_suggestion',
+        category: 'retention',
+        metricBasis: `${customerPatterns.repeatPurchaseRatePercent}% repeat purchase rate`,
+        title: 'Opportunity to increase repeat-customer orders',
+        detail: `Only ${customerPatterns.returningBuyers} of ${customerPatterns.uniqueBuyers} buyers ordered more than once (${customerPatterns.repeatPurchaseRatePercent}%). Consider activating Store Notices or capped Referral Rewards for follow-up orders.`,
       });
     }
   }
@@ -1372,6 +1804,8 @@ export function buildSmartProfitEngineReport(params: {
     monthlyUnits: 40,
     unitsPerOrder: 1,
     platformFeeRateBps: DEFAULT_OPTION_A_PLATFORM_FEE_BPS,
+    otherCostPerOrderKobo,
+    otherCostPerUnitKobo,
   });
 
   return {
@@ -1382,12 +1816,36 @@ export function buildSmartProfitEngineReport(params: {
       ledgerSummary,
       reconciledFromLedger: reconciliation.reconciled,
       reconciliation,
+      additionalCostSettings: {
+        otherCostPerOrderKobo,
+        otherCostPerUnitKobo,
+      },
+      additionalPromoOrCustomCostsKobo,
+      qualifiedReferralRewardsKobo,
+      adjustedNetProfitKobo,
     },
     defaultSimulation,
     priceRecommendations,
+    productProfitability: {
+      hasInsufficientData: soldProducts.length === 0,
+      soldProductCount: soldProducts.length,
+      highestNetProfit,
+      highestRevenue,
+      lowestMargin,
+      highRefundRisk,
+      needsPriceAdjustment,
+      weakOrNegativeProfitability,
+    },
+    trendAnalysis: {
+      granularity: trendGranularity,
+      series: trendSeries,
+      productDemand,
+      customerPatterns,
+      periodComparison,
+    },
     insights,
     methodologyNote:
-      'Calculations use deterministic integer-kobo arithmetic and reconcileResellerLedger() against immutable M6 double-entry ledger transactions. Paystack gateway fees (1.5% + ₦100 waived < ₦2,500, capped at ₦2,000) are sandbox estimates.',
+      'Calculations use deterministic integer-kobo arithmetic and reconcileResellerLedger() against immutable M6 double-entry ledger transactions. Paystack gateway fees (1.5% + ₦100 waived < ₦2,500, capped at ₦2,000) are sandbox estimates; rule suggestions and estimates are tagged separately from verified actuals.',
   };
 }
 

@@ -1,10 +1,15 @@
 import {
   calculatePlanPricing,
+  INTRO_MONTHLY_DISCOUNT_BPS,
+  INTRO_MONTHLY_DISCOUNT_PERCENT,
+  INTRO_MONTHLY_PROMO_CODE,
   PRO_MONTHLY_PRICE_NAIRA,
   STARTER_MONTHLY_PRICE_NAIRA,
   type BillingPeriod,
   type PlanId,
 } from '../data/pricing.ts';
+
+export { INTRO_MONTHLY_DISCOUNT_BPS, INTRO_MONTHLY_DISCOUNT_PERCENT, INTRO_MONTHLY_PROMO_CODE };
 
 export type PaymentStatus = 'pending' | 'successful' | 'failed' | 'expired' | 'refunded';
 
@@ -70,10 +75,17 @@ export const PAYMENT_PROVIDER_COMPARISON: PaymentProviderSummary = {
   vatNotice: 'Note: 7.5% Nigerian VAT applies to processor transaction fees.',
 };
 
+export const INTRO_MONTHLY_DISCOUNTED_AMOUNTS_KOBO: Readonly<Record<PlanId, number>> = {
+  starter: 425000, // Starter 1st Month (₦4,250 = ₦5,000 - 15%)
+  pro: 1530000, // Pro 1st Month (₦15,300 = ₦18,000 - 15%)
+};
+
 export const ALLOWED_SUBSCRIPTION_AMOUNTS_KOBO: ReadonlySet<number> = new Set([
+  425000, // Starter Intro First Month (₦4,250)
   500000, // Starter Monthly (₦5,000)
   1350000, // Starter 3 Months (₦13,500)
   5000000, // Starter Yearly (₦50,000)
+  1530000, // Pro Intro First Month (₦15,300)
   1800000, // Pro Monthly (₦18,000)
   4860000, // Pro 3 Months (₦48,600)
   18000000, // Pro Yearly (₦180,000)
@@ -85,11 +97,43 @@ export interface PlanPricingKobo {
   currency: 'NGN';
   monthlyPriceKobo: number;
   regularTotalKobo: number;
+  originalAmountKobo: number;
   discountKobo: number;
+  discountAmountKobo: number;
   amountKobo: number;
   amountNaira: number;
+  renewalAmountKobo: number;
+  introPromoApplied: boolean;
+  introPromoCode: string;
   durationDays: number;
   durationLabel: string;
+}
+
+export interface IntroPromoEligibilitySummary {
+  eligible: boolean;
+  promoCode: typeof INTRO_MONTHLY_PROMO_CODE;
+  discountPercent: number;
+  alreadyRedeemed: boolean;
+  reason: string;
+  starter: PlanPricingKobo;
+  pro: PlanPricingKobo;
+}
+
+export function normalizeEmailForPromo(email: string): string {
+  const trimmed = String(email || '').trim().toLowerCase();
+  const atIndex = trimmed.lastIndexOf('@');
+  if (atIndex <= 0) return trimmed;
+  let local = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  if (domain === 'gmail.com' || domain === 'googlemail.com') {
+    const plusIndex = local.indexOf('+');
+    if (plusIndex !== -1) {
+      local = local.slice(0, plusIndex);
+    }
+    local = local.replace(/\./g, '');
+    return `${local}@gmail.com`;
+  }
+  return `${local}@${domain}`;
 }
 
 export function nairaToKobo(amountNaira: number): number {
@@ -115,16 +159,24 @@ export function formatKoboAsNaira(amountKobo: number): string {
 export function getPlanPricingKobo(
   planId: PlanId,
   billingPeriod: BillingPeriod,
+  options?: { introPromoEligible?: boolean },
 ): PlanPricingKobo {
   const baseMonthlyNaira =
     planId === 'pro' ? PRO_MONTHLY_PRICE_NAIRA : STARTER_MONTHLY_PRICE_NAIRA;
   const monthlyPriceKobo = baseMonthlyNaira * 100;
   const calc = calculatePlanPricing(planId, billingPeriod);
-  const amountKobo = calc.totalPayableNaira * 100;
   const regularTotalKobo = calc.regularTotalNaira * 100;
-  const discountKobo = calc.savingsNaira * 100;
+  const baseAmountKobo = calc.totalPayableNaira * 100;
   const durationDays =
     billingPeriod === 'yearly' ? 365 : billingPeriod === 'quarterly' ? 90 : 30;
+
+  const applyIntroPromo =
+    billingPeriod === 'monthly' && options?.introPromoEligible === true;
+  const introDiscountKobo = applyIntroPromo
+    ? Math.trunc((regularTotalKobo * INTRO_MONTHLY_DISCOUNT_BPS) / 10000)
+    : 0;
+  const amountKobo = applyIntroPromo ? regularTotalKobo - introDiscountKobo : baseAmountKobo;
+  const discountKobo = regularTotalKobo - amountKobo;
 
   return {
     planId,
@@ -132,11 +184,32 @@ export function getPlanPricingKobo(
     currency: 'NGN',
     monthlyPriceKobo,
     regularTotalKobo,
+    originalAmountKobo: regularTotalKobo,
     discountKobo,
+    discountAmountKobo: discountKobo,
     amountKobo,
-    amountNaira: calc.totalPayableNaira,
+    amountNaira: amountKobo / 100,
+    renewalAmountKobo: baseAmountKobo,
+    introPromoApplied: applyIntroPromo,
+    introPromoCode: applyIntroPromo ? INTRO_MONTHLY_PROMO_CODE : '',
     durationDays,
     durationLabel: calc.durationLabel,
+  };
+}
+
+export function buildIntroPromoSummary(params: {
+  eligible: boolean;
+  alreadyRedeemed: boolean;
+  reason: string;
+}): IntroPromoEligibilitySummary {
+  return {
+    eligible: params.eligible,
+    promoCode: INTRO_MONTHLY_PROMO_CODE,
+    discountPercent: INTRO_MONTHLY_DISCOUNT_PERCENT,
+    alreadyRedeemed: params.alreadyRedeemed,
+    reason: params.reason,
+    starter: getPlanPricingKobo('starter', 'monthly', { introPromoEligible: params.eligible }),
+    pro: getPlanPricingKobo('pro', 'monthly', { introPromoEligible: params.eligible }),
   };
 }
 
@@ -186,6 +259,12 @@ export interface SubscriptionRecord {
   liveBillingActive: false;
   lastPaymentRef: string;
   amountKobo: number;
+  originalAmountKobo?: number;
+  discountAmountKobo?: number;
+  renewalAmountKobo?: number;
+  introPromoApplied?: boolean;
+  introPromoCode?: string;
+  introPromoRedeemed?: boolean;
   currency: 'NGN';
   startedAt: string;
   expiresAt: string;

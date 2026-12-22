@@ -25,6 +25,7 @@ import { DEMO_CATALOG_PRODUCTS } from '../data/mockCatalog';
 import { CANONICAL_DEMO_PRODUCTS } from '../lib/catalog';
 import {
   BILLING_PERIOD_OPTIONS,
+  calculateIntroMonthlyPricing,
   calculatePlanPricing,
   formatNairaCurrency,
   PLAN_DEFINITIONS,
@@ -1488,6 +1489,10 @@ export function OnboardingPage() {
                       {(['starter', 'pro'] as const).map((planId) => {
                         const plan = PLAN_DEFINITIONS[planId];
                         const calc = calculatePlanPricing(planId, draft.intendedBillingPeriod);
+                        const intro =
+                          draft.intendedBillingPeriod === 'monthly'
+                            ? calculateIntroMonthlyPricing(planId)
+                            : null;
                         const selected = draft.intendedPlanId === planId;
                         return (
                           <div
@@ -1509,13 +1514,31 @@ export function OnboardingPage() {
                               </div>
 
                               <div>
-                                <p className="font-heading text-2xl font-extrabold text-[#0D0F12] tabular-nums">
-                                  {calc.formattedTotal}
-                                </p>
-                                <p className="text-xs text-[#525866]">
-                                  {calc.durationLabel}
-                                  {calc.savingsNote ? ` · ${calc.savingsNote}` : ''}
-                                </p>
+                                {intro ? (
+                                  <>
+                                    <div className="flex flex-wrap items-baseline gap-2">
+                                      <p className="font-heading text-2xl font-extrabold text-[#0D0F12] tabular-nums">
+                                        {intro.formattedFirstMonthTotal}
+                                      </p>
+                                      <span className="text-xs text-[#525866] line-through tabular-nums">
+                                        {intro.formattedRegularMonthly}
+                                      </span>
+                                    </div>
+                                    <p className="text-xs font-semibold text-[#065F46]">
+                                      15% off 1st month · {intro.renewalNote}
+                                    </p>
+                                  </>
+                                ) : (
+                                  <>
+                                    <p className="font-heading text-2xl font-extrabold text-[#0D0F12] tabular-nums">
+                                      {calc.formattedTotal}
+                                    </p>
+                                    <p className="text-xs text-[#525866]">
+                                      {calc.durationLabel}
+                                      {calc.savingsNote ? ` · ${calc.savingsNote}` : ''}
+                                    </p>
+                                  </>
+                                )}
                               </div>
 
                               <p className="text-xs text-[#525866]">{plan.positioning}</p>
@@ -1641,9 +1664,28 @@ export function OnboardingPage() {
                         <p className="text-sm font-bold text-[#0D0F12]">
                           {selectedPlanDef.name} ({selectedPlanCalc.durationLabel})
                         </p>
-                        <p className="font-mono text-sm font-extrabold text-[#0D0F12] tabular-nums">
-                          {selectedPlanCalc.formattedTotal}
-                        </p>
+                        {draft.intendedBillingPeriod === 'monthly' ? (
+                          (() => {
+                            const intro = calculateIntroMonthlyPricing(draft.intendedPlanId);
+                            return (
+                              <>
+                                <p className="font-mono text-sm font-extrabold text-[#0D0F12] tabular-nums">
+                                  {intro.formattedFirstMonthTotal}{' '}
+                                  <span className="text-xs font-normal text-[#525866] line-through">
+                                    {intro.formattedRegularMonthly}
+                                  </span>
+                                </p>
+                                <p className="text-[11px] font-semibold text-[#065F46]">
+                                  15% off 1st month (if eligible) · {intro.renewalNote}
+                                </p>
+                              </>
+                            );
+                          })()
+                        ) : (
+                          <p className="font-mono text-sm font-extrabold text-[#0D0F12] tabular-nums">
+                            {selectedPlanCalc.formattedTotal}
+                          </p>
+                        )}
                         <p className="text-xs text-[#525866]">
                           Subscription status: Not activated yet
                         </p>

@@ -131,3 +131,78 @@ test('M4 Product Selection Assistant flags Starter locks while computing kobo ma
   assert.equal(unlockedCount, 2);
   assert.equal(lockedCount, 7);
 });
+
+test('M11 Phase 1 compliance filter blocks betting, sportsbook, casino, gambling brands, and obfuscation while preserving legitimate gaming top-ups', () => {
+  const prohibitedCases = [
+    { name: 'Instant Betting Wallet Funding', description: 'Top up your account fast.', category: 'Digital gift cards' },
+    { name: 'Sportsbook Credit Voucher', description: 'Official voucher code.', category: 'Digital gift cards' },
+    { name: 'Online Casino Chips Pack', description: 'Play live roulette and blackjack.', category: 'Gaming products' },
+    { name: 'Weekend Gambling Jackpot Credits', description: 'Try your luck on slots.', category: 'Gaming products' },
+    { name: 'Local Bookmaker Deposit PIN', description: 'Fast deposit.', category: 'Digital gift cards' },
+    { name: 'National Lottery Ticket Bundle', description: 'Instant lotto entry.', category: 'Digital gift cards' },
+    { name: 'Sports Betting Express Voucher', description: 'High match odds tips.', category: 'Gaming products' },
+    { name: 'Bet9ja Instant Wallet Top-Up', description: 'Direct account funding.', category: 'Digital gift cards' },
+    { name: 'SportyBet Credit Code', description: 'Instant top-up.', category: 'Digital gift cards' },
+    { name: '1xBet Funding Voucher', description: 'Fast funding.', category: 'Digital gift cards' },
+    { name: 'Betway Account Credit', description: 'Prepaid top-up.', category: 'Digital gift cards' },
+    // Obfuscation bypass attempts
+    { name: 'B.e.t.9.j.a Instant Credit', description: 'Fast funding.', category: 'Digital gift cards' },
+    { name: '1-x-B3t Deposit Pack', description: 'Quick reload.', category: 'Digital gift cards' },
+    { name: 'S p o r t y B e t Voucher', description: 'Direct code.', category: 'Digital gift cards' },
+    { name: 'C4sino VIP Pass', description: 'Online g@mbling credits.', category: 'Gaming products' },
+    { name: 'Sp0rtsbook Reload', description: 'Fast delivery.', category: 'Digital gift cards' },
+    // Category-level violation
+    { name: 'Instant Reload Pack', description: 'Clean description.', category: 'Sportsbook & Betting' },
+    // Metadata-level violation
+    {
+      name: 'Digital Credit Voucher',
+      description: 'Prepaid voucher code.',
+      category: 'Digital gift cards',
+      metadata: { partnerBrand: 'b_e_t_w_a_y', tags: ['wallet funding'] },
+    },
+  ];
+
+  for (const item of prohibitedCases) {
+    const res = validateProductCompliance(item);
+    assert.equal(res.valid, false, `Expected prohibited listing to be blocked: ${item.name}`);
+  }
+
+  // Legitimate authorised gaming products must remain accepted
+  const legitimateGamingCases = [
+    {
+      name: 'Call of Duty Mobile (CODM) CP Top-Up — Demo Listing',
+      description: 'Authorised gaming credits for CODM players (Demo Sandbox Only).',
+      category: 'Gaming products',
+    },
+    {
+      name: 'Apex Arena 2,400 Official Gaming Credits',
+      description: 'Official publisher-authorised digital gaming credits.',
+      category: 'Gaming products',
+    },
+    {
+      name: 'PUBG Mobile UC Official Top-Up',
+      description: 'Publisher-authorised UC top-up with region verification.',
+      category: 'Gaming products',
+    },
+    {
+      name: 'Steam Wallet Digital Gift Card',
+      description: 'Authorised retail store voucher for PC games.',
+      category: 'Digital gift cards',
+    },
+    {
+      name: 'PlayStation Network Store Credit',
+      description: 'Official console store voucher for games and add-ons.',
+      category: 'Digital gift cards',
+    },
+    {
+      name: 'Roblox Official Robux Voucher',
+      description: 'Authorised gaming voucher for avatar and experience items.',
+      category: 'Gaming products',
+    },
+  ];
+
+  for (const item of legitimateGamingCases) {
+    const res = validateProductCompliance(item);
+    assert.equal(res.valid, true, `Expected legitimate gaming listing to pass: ${item.name} (${res.reason})`);
+  }
+});

@@ -25,6 +25,7 @@ import {
   formatKoboAsNaira,
   getPlanPricingKobo,
   PAYMENT_PROVIDER_COMPARISON,
+  type IntroPromoEligibilitySummary,
   type PaymentChannel,
   type PaymentStatus,
   type SubscriptionEntitlements,
@@ -40,6 +41,11 @@ interface PaymentRecordDto {
   provider: 'paystack';
   environment: 'sandbox';
   amountKobo: number;
+  originalAmountKobo?: number;
+  discountAmountKobo?: number;
+  renewalAmountKobo?: number;
+  introPromoApplied?: boolean;
+  introPromoCode?: string;
   currency: 'NGN';
   status: PaymentStatus;
   expiresAt: string;
@@ -110,6 +116,7 @@ export function CheckoutPage() {
   const [currentEntitlements, setCurrentEntitlements] = useState<SubscriptionEntitlements | null>(
     subscriptionEntitlements,
   );
+  const [introPromo, setIntroPromo] = useState<IntroPromoEligibilitySummary | null>(null);
 
   const [initiating, setInitiating] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -119,9 +126,13 @@ export function CheckoutPage() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [showProviderComparison, setShowProviderComparison] = useState(false);
 
+  const isIntroPromoEligible = introPromo?.eligible === true;
   const pricing = useMemo(
-    () => getPlanPricingKobo(selectedPlan, selectedBilling),
-    [selectedPlan, selectedBilling],
+    () =>
+      getPlanPricingKobo(selectedPlan, selectedBilling, {
+        introPromoEligible: isIntroPromoEligible,
+      }),
+    [selectedPlan, selectedBilling, isIntroPromoEligible],
   );
 
   useEffect(() => {
@@ -138,6 +149,7 @@ export function CheckoutPage() {
         apiRequest<{
           subscription: SubscriptionRecord | null;
           entitlements: SubscriptionEntitlements;
+          introPromo?: IntroPromoEligibilitySummary;
         }>('/api/v1/subscriptions/me', { idToken: token }),
         apiRequest<{ payments: PaymentRecordDto[] }>('/api/v1/payments/history', {
           idToken: token,
@@ -145,6 +157,9 @@ export function CheckoutPage() {
       ]);
       setCurrentSub(subRes.subscription);
       setCurrentEntitlements(subRes.entitlements);
+      if (subRes.introPromo) {
+        setIntroPromo(subRes.introPromo);
+      }
       setPaymentHistory(histRes.payments);
     } catch (err) {
       setErrorMessage(
@@ -178,6 +193,7 @@ export function CheckoutPage() {
       const res = await apiRequest<{
         payment: PaymentRecordDto;
         instructions: PaymentInstructionsDto;
+        introPromo?: IntroPromoEligibilitySummary;
       }>('/api/v1/payments/initiate', {
         method: 'POST',
         idToken: token,
@@ -190,6 +206,9 @@ export function CheckoutPage() {
       });
       setActivePayment(res.payment);
       setInstructions(res.instructions);
+      if (res.introPromo) {
+        setIntroPromo(res.introPromo);
+      }
       await loadSubscriptionAndHistory();
     } catch (err) {
       setErrorMessage(
@@ -211,6 +230,7 @@ export function CheckoutPage() {
         payment: PaymentRecordDto;
         subscription: SubscriptionRecord | null;
         entitlements: SubscriptionEntitlements;
+        introPromo?: IntroPromoEligibilitySummary;
       }>('/api/v1/payments/verify', {
         method: 'POST',
         idToken: token,
@@ -222,6 +242,9 @@ export function CheckoutPage() {
       setActivePayment(res.payment);
       setCurrentSub(res.subscription);
       setCurrentEntitlements(res.entitlements);
+      if (res.introPromo) {
+        setIntroPromo(res.introPromo);
+      }
       setIdempotencySeed(`ck_${Date.now().toString(36)}`);
       await Promise.all([loadSubscriptionAndHistory(), refreshSession(false)]);
     } catch (err) {
@@ -282,11 +305,35 @@ export function CheckoutPage() {
                 action={<Badge tone="neutral">NGN Checkout</Badge>}
               />
               <CardBody className="space-y-5">
+                {/* Intro Promo Status Notice */}
+                {introPromo && (
+                  <Alert
+                    tone={
+                      introPromo.eligible && selectedBilling === 'monthly'
+                        ? 'success'
+                        : 'info'
+                    }
+                    title={
+                      introPromo.eligible && selectedBilling === 'monthly'
+                        ? '15% First-Month Intro Offer Applied Automatically'
+                        : introPromo.eligible
+                          ? '15% First-Month Offer Available on Monthly Billing'
+                          : 'Standard Subscription Pricing Applies'
+                    }
+                  >
+                    {selectedBilling === 'monthly'
+                      ? introPromo.reason
+                      : 'Quarterly (Save 10%) and Yearly (2 Months Free) savings are shown below. The 15% introductory offer applies strictly to the first monthly billing cycle.'}
+                  </Alert>
+                )}
+
                 {/* Plan Switcher */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {(['starter', 'pro'] as const).map((planId) => {
                     const def = PLAN_DEFINITIONS[planId];
-                    const planPricing = getPlanPricingKobo(planId, selectedBilling);
+                    const planPricing = getPlanPricingKobo(planId, selectedBilling, {
+                      introPromoEligible: isIntroPromoEligible,
+                    });
                     const isSelected = selectedPlan === planId;
                     return (
                       <button
@@ -312,12 +359,25 @@ export function CheckoutPage() {
                             {planId === 'pro' ? '8 Categories' : '2 Core Categories'}
                           </Badge>
                         </div>
-                        <p className="mt-2 font-heading text-2xl font-extrabold text-[#0D0F12] tabular-nums">
-                          {formatKoboAsNaira(planPricing.amountKobo)}
-                        </p>
-                        <p className="text-xs text-[#525866] mt-0.5">
-                          {planPricing.durationLabel} · {planId === 'pro' ? 'Full catalog + Smart Profit Engine' : 'Virtual numbers + Airtime & Data'}
-                        </p>
+                        <div className="mt-2 flex flex-wrap items-baseline gap-2">
+                          <p className="font-heading text-2xl font-extrabold text-[#0D0F12] tabular-nums">
+                            {formatKoboAsNaira(planPricing.amountKobo)}
+                          </p>
+                          {planPricing.introPromoApplied && (
+                            <span className="text-xs text-[#525866] line-through tabular-nums">
+                              {formatKoboAsNaira(planPricing.originalAmountKobo)}
+                            </span>
+                          )}
+                        </div>
+                        {planPricing.introPromoApplied ? (
+                          <p className="text-xs font-semibold text-[#065F46] mt-0.5">
+                            1st month (-15%) · Renews at {formatKoboAsNaira(planPricing.renewalAmountKobo)}/mo
+                          </p>
+                        ) : (
+                          <p className="text-xs text-[#525866] mt-0.5">
+                            {planPricing.durationLabel} · {planId === 'pro' ? 'Full catalog + Smart Profit Engine' : 'Virtual numbers + Airtime & Data'}
+                          </p>
+                        )}
                       </button>
                     );
                   })}
@@ -402,9 +462,40 @@ export function CheckoutPage() {
 
                 {/* Amount Summary & Initiate Button */}
                 <div className="rounded-[16px] bg-[#0D0F12] text-white p-5 space-y-4">
+                  {(pricing.introPromoApplied || pricing.discountAmountKobo > 0) && (
+                    <div className="space-y-1.5 pb-3 border-b border-white/15 text-xs">
+                      <div className="flex items-center justify-between gap-2 text-[#D1D5DB]">
+                        <span>Original Price ({pricing.durationLabel})</span>
+                        <span className="font-mono line-through tabular-nums">
+                          {formatKoboAsNaira(pricing.originalAmountKobo)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[#FDE047] font-semibold">
+                        <span>
+                          {pricing.introPromoApplied
+                            ? `Intro First-Month Discount (${pricing.introPromoCode} · 15% off)`
+                            : selectedBilling === 'quarterly'
+                              ? 'Quarterly Savings (10% off)'
+                              : 'Yearly Savings (2 Months Free)'}
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          -{formatKoboAsNaira(pricing.discountAmountKobo)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[#D1D5DB]">
+                        <span>Renewal Price (subsequent cycles)</span>
+                        <span className="font-mono text-white tabular-nums">
+                          {formatKoboAsNaira(pricing.renewalAmountKobo)}/{selectedBilling === 'monthly' ? 'month' : pricing.durationLabel.toLowerCase()}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between gap-4">
                     <div>
-                      <p className="text-xs text-[#D1D5DB]">Total Payable (Sandbox)</p>
+                      <p className="text-xs text-[#D1D5DB]">
+                        {pricing.introPromoApplied ? 'First Month Payable Today (Sandbox)' : 'Total Payable (Sandbox)'}
+                      </p>
                       <p className="font-heading text-3xl font-extrabold text-[#FDE047] tabular-nums">
                         {formatKoboAsNaira(pricing.amountKobo)}
                       </p>
@@ -610,6 +701,24 @@ export function CheckoutPage() {
                     sandbox (liveBillingActive: false)
                   </span>
                 </div>
+                <div className="flex justify-between">
+                  <span className="text-[#525866]">Intro 15% First-Month Promo</span>
+                  <span className="font-semibold text-[#0D0F12]">
+                    {introPromo?.alreadyRedeemed || currentSub?.introPromoRedeemed
+                      ? 'Redeemed'
+                      : introPromo?.eligible
+                        ? 'Eligible (Auto on 1st monthly)'
+                        : 'Not eligible'}
+                  </span>
+                </div>
+                {currentSub?.renewalAmountKobo ? (
+                  <div className="flex justify-between">
+                    <span className="text-[#525866]">Next Renewal Rate</span>
+                    <span className="font-mono text-xs font-semibold text-[#0D0F12]">
+                      {formatKoboAsNaira(currentSub.renewalAmountKobo)}
+                    </span>
+                  </div>
+                ) : null}
                 {currentSub?.expiresAt && (
                   <div className="flex justify-between pt-2 border-t border-[#E5E5E0]">
                     <span className="text-[#525866]">Sandbox Period Ends</span>
@@ -695,12 +804,20 @@ export function CheckoutPage() {
                           </p>
                           <p className="text-[#525866]">
                             {item.planId.toUpperCase()} · {item.billingPeriod} · {item.channel}
+                            {item.introPromoApplied ? ' · 15% Intro Promo' : ''}
                           </p>
                         </div>
                         <div className="text-right shrink-0 space-y-1">
-                          <p className="font-mono font-bold text-[#0D0F12]">
-                            {formatKoboAsNaira(item.amountKobo)}
-                          </p>
+                          <div className="flex items-center justify-end gap-1.5">
+                            {item.introPromoApplied && item.originalAmountKobo ? (
+                              <span className="font-mono text-[11px] text-[#525866] line-through">
+                                {formatKoboAsNaira(item.originalAmountKobo)}
+                              </span>
+                            ) : null}
+                            <p className="font-mono font-bold text-[#0D0F12]">
+                              {formatKoboAsNaira(item.amountKobo)}
+                            </p>
+                          </div>
                           <Badge tone={getStatusBadgeTone(item.status)}>{item.status}</Badge>
                         </div>
                       </div>

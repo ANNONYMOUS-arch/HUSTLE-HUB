@@ -85,6 +85,8 @@ export interface SmartProfitOptionAKoboInput {
   monthlyUnits: number;
   unitsPerOrder?: number;
   platformFeeRateBps?: number;
+  otherCostPerOrderKobo?: number;
+  otherCostPerUnitKobo?: number;
 }
 
 export interface SmartProfitOptionAKoboResult {
@@ -93,6 +95,8 @@ export interface SmartProfitOptionAKoboResult {
   monthlyUnits: number;
   unitsPerOrder: number;
   platformFeeRateBps: number;
+  otherCostPerOrderKobo: number;
+  otherCostPerUnitKobo: number;
   gatewayFeeEstimated: true;
   perOrderSellingKobo: number;
   perOrderCostKobo: number;
@@ -100,38 +104,85 @@ export interface SmartProfitOptionAKoboResult {
   perOrderGatewayFeeKobo: number;
   perOrderTotalFeesKobo: number;
   perOrderNetProfitKobo: number;
+  perOrderAdditionalCostKobo: number;
+  perOrderAdjustedNetProfitKobo: number;
   monthlyGrossRevenueKobo: number;
   monthlySupplierCostKobo: number;
   monthlyPlatformFeesKobo: number;
   monthlyGatewayFeesKobo: number;
   monthlyTotalFeesKobo: number;
   monthlyNetProfitKobo: number;
+  monthlyAdditionalCostKobo: number;
+  monthlyAdjustedNetProfitKobo: number;
   unitMarginKobo: number;
+  adjustedUnitMarginKobo: number;
   netMarginPercent: number;
+  adjustedNetMarginPercent: number;
   markupPercent: number;
   breakEvenUnitPriceKobo: number;
+  adjustedBreakEvenUnitPriceKobo: number;
   isViable: boolean;
+  isAdjustedViable: boolean;
+}
+
+export interface SellingPriceScenarioPoint {
+  label: string;
+  targetMarginPercent: number | null;
+  unitSellingPriceKobo: number;
+  perOrderSellingKobo: number;
+  perOrderCostKobo: number;
+  perOrderPlatformFeeKobo: number;
+  perOrderGatewayFeeKobo: number;
+  perOrderAdditionalCostKobo: number;
+  perOrderNetProfitKobo: number;
+  perOrderAdjustedNetProfitKobo: number;
+  netMarginPercent: number;
+  adjustedNetMarginPercent: number;
+  isCheckoutViable: boolean;
+  isAdjustedViable: boolean;
+}
+
+export interface CustomTargetMarginScenarioResult {
+  targetNetMarginPercent: number;
+  recommendedUnitPriceKobo: number;
+  marketPriceKobo: null;
+  marketPriceStatus: 'not_connected';
+  marketPriceNote: string;
+  simulation: SmartProfitOptionAKoboResult;
+}
+
+function clampNonNegativeInt(val: number | undefined): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 0;
+  return Math.max(0, Math.trunc(val));
 }
 
 export function findBreakEvenSellingPriceKobo(params: {
   unitCostKobo: number;
   unitsPerOrder?: number;
   platformFeeRateBps?: number;
+  otherCostPerOrderKobo?: number;
+  otherCostPerUnitKobo?: number;
 }): number {
-  const unitCostKobo = Math.max(0, Math.trunc(params.unitCostKobo));
+  const unitCostKobo = clampNonNegativeInt(params.unitCostKobo);
   const unitsPerOrder = Math.max(1, Math.min(50, Math.trunc(params.unitsPerOrder ?? 1)));
-  const bps = Math.max(0, Math.min(5000, Math.trunc(params.platformFeeRateBps ?? DEFAULT_OPTION_A_PLATFORM_FEE_BPS)));
-  if (unitCostKobo === 0) return 0;
+  const bps = Math.max(
+    0,
+    Math.min(5000, Math.trunc(params.platformFeeRateBps ?? DEFAULT_OPTION_A_PLATFORM_FEE_BPS)),
+  );
+  const otherPerOrder = clampNonNegativeInt(params.otherCostPerOrderKobo);
+  const otherPerUnit = clampNonNegativeInt(params.otherCostPerUnitKobo);
+  const totalFixedExtraPerOrder = otherPerOrder + otherPerUnit * unitsPerOrder;
+  if (unitCostKobo === 0 && totalFixedExtraPerOrder === 0) return 0;
 
-  let low = unitCostKobo;
-  let high = Math.max(unitCostKobo * 3 + 250_000, 500_000);
+  let low = unitCostKobo + otherPerUnit;
+  let high = Math.max(low * 3 + totalFixedExtraPerOrder + 250_000, 500_000);
   while (low < high) {
     const mid = Math.floor((low + high) / 2);
     const total = mid * unitsPerOrder;
     const cost = unitCostKobo * unitsPerOrder;
     const plat = Math.round((total * bps) / 10000);
     const gw = estimatePaystackGatewayFeeKobo(total);
-    if (total - cost - plat - gw >= 0) {
+    if (total - cost - plat - gw - totalFixedExtraPerOrder >= 0) {
       high = mid;
     } else {
       low = mid + 1;
@@ -145,22 +196,36 @@ export function findTargetMarginSellingPriceKobo(params: {
   targetNetMarginPercent: number;
   unitsPerOrder?: number;
   platformFeeRateBps?: number;
+  otherCostPerOrderKobo?: number;
+  otherCostPerUnitKobo?: number;
 }): number {
-  const unitCostKobo = Math.max(0, Math.trunc(params.unitCostKobo));
+  const unitCostKobo = clampNonNegativeInt(params.unitCostKobo);
   const unitsPerOrder = Math.max(1, Math.min(50, Math.trunc(params.unitsPerOrder ?? 1)));
-  const bps = Math.max(0, Math.min(5000, Math.trunc(params.platformFeeRateBps ?? DEFAULT_OPTION_A_PLATFORM_FEE_BPS)));
+  const bps = Math.max(
+    0,
+    Math.min(5000, Math.trunc(params.platformFeeRateBps ?? DEFAULT_OPTION_A_PLATFORM_FEE_BPS)),
+  );
+  const otherPerOrder = clampNonNegativeInt(params.otherCostPerOrderKobo);
+  const otherPerUnit = clampNonNegativeInt(params.otherCostPerUnitKobo);
+  const totalFixedExtraPerOrder = otherPerOrder + otherPerUnit * unitsPerOrder;
   const targetRatio = Math.max(0, Math.min(0.85, params.targetNetMarginPercent / 100));
-  if (unitCostKobo === 0) return 0;
+  if (unitCostKobo === 0 && totalFixedExtraPerOrder === 0) return 0;
 
-  let low = findBreakEvenSellingPriceKobo({ unitCostKobo, unitsPerOrder, platformFeeRateBps: bps });
-  let high = Math.max(low * 4 + 300_000, 50_000_000);
+  let low = findBreakEvenSellingPriceKobo({
+    unitCostKobo,
+    unitsPerOrder,
+    platformFeeRateBps: bps,
+    otherCostPerOrderKobo: otherPerOrder,
+    otherCostPerUnitKobo: otherPerUnit,
+  });
+  let high = Math.max(low * 5 + totalFixedExtraPerOrder + 300_000, 50_000_000);
   while (low < high) {
     const mid = Math.floor((low + high) / 2);
     const total = mid * unitsPerOrder;
     const cost = unitCostKobo * unitsPerOrder;
     const plat = Math.round((total * bps) / 10000);
     const gw = estimatePaystackGatewayFeeKobo(total);
-    const net = total - cost - plat - gw;
+    const net = total - cost - plat - gw - totalFixedExtraPerOrder;
     if (total > 0 && net / total >= targetRatio) {
       high = mid;
     } else {
@@ -174,21 +239,27 @@ export function findTargetMarginSellingPriceKobo(params: {
 export function calculateSmartProfitOptionAKobo(
   input: SmartProfitOptionAKoboInput,
 ): SmartProfitOptionAKoboResult {
-  const unitCostKobo = Math.max(0, Math.trunc(input.unitCostKobo));
-  const unitSellingPriceKobo = Math.max(0, Math.trunc(input.unitSellingPriceKobo));
-  const monthlyUnits = Math.max(0, Math.trunc(input.monthlyUnits));
+  const unitCostKobo = clampNonNegativeInt(input.unitCostKobo);
+  const unitSellingPriceKobo = clampNonNegativeInt(input.unitSellingPriceKobo);
+  const monthlyUnits = clampNonNegativeInt(input.monthlyUnits);
   const unitsPerOrder = Math.max(1, Math.min(50, Math.trunc(input.unitsPerOrder ?? 1)));
   const platformFeeRateBps = Math.max(
     0,
     Math.min(5000, Math.trunc(input.platformFeeRateBps ?? DEFAULT_OPTION_A_PLATFORM_FEE_BPS)),
   );
+  const otherCostPerOrderKobo = clampNonNegativeInt(input.otherCostPerOrderKobo);
+  const otherCostPerUnitKobo = clampNonNegativeInt(input.otherCostPerUnitKobo);
 
   const perOrderSellingKobo = unitSellingPriceKobo * unitsPerOrder;
   const perOrderCostKobo = unitCostKobo * unitsPerOrder;
   const perOrderPlatformFeeKobo = Math.round((perOrderSellingKobo * platformFeeRateBps) / 10000);
   const perOrderGatewayFeeKobo = estimatePaystackGatewayFeeKobo(perOrderSellingKobo);
   const perOrderTotalFeesKobo = perOrderPlatformFeeKobo + perOrderGatewayFeeKobo;
+  // Option A net profit before optional promo/custom costs (never double-counts fees)
   const perOrderNetProfitKobo = perOrderSellingKobo - perOrderCostKobo - perOrderTotalFeesKobo;
+  const perOrderAdditionalCostKobo =
+    otherCostPerOrderKobo + otherCostPerUnitKobo * unitsPerOrder;
+  const perOrderAdjustedNetProfitKobo = perOrderNetProfitKobo - perOrderAdditionalCostKobo;
 
   // Scale monthly simulation cleanly by order equivalent
   const orderCountEquivalent = monthlyUnits / unitsPerOrder;
@@ -199,11 +270,20 @@ export function calculateSmartProfitOptionAKobo(
   const monthlyTotalFeesKobo = monthlyPlatformFeesKobo + monthlyGatewayFeesKobo;
   const monthlyNetProfitKobo =
     monthlyGrossRevenueKobo - monthlySupplierCostKobo - monthlyTotalFeesKobo;
+  const monthlyAdditionalCostKobo =
+    Math.round(otherCostPerOrderKobo * orderCountEquivalent) +
+    otherCostPerUnitKobo * monthlyUnits;
+  const monthlyAdjustedNetProfitKobo = monthlyNetProfitKobo - monthlyAdditionalCostKobo;
 
   const unitMarginKobo = Math.round(perOrderNetProfitKobo / unitsPerOrder);
+  const adjustedUnitMarginKobo = Math.round(perOrderAdjustedNetProfitKobo / unitsPerOrder);
   const netMarginPercent =
     perOrderSellingKobo > 0
       ? Math.round((perOrderNetProfitKobo / perOrderSellingKobo) * 1000) / 10
+      : 0;
+  const adjustedNetMarginPercent =
+    perOrderSellingKobo > 0
+      ? Math.round((perOrderAdjustedNetProfitKobo / perOrderSellingKobo) * 1000) / 10
       : 0;
   const markupPercent =
     unitCostKobo > 0
@@ -214,6 +294,13 @@ export function calculateSmartProfitOptionAKobo(
     unitsPerOrder,
     platformFeeRateBps,
   });
+  const adjustedBreakEvenUnitPriceKobo = findBreakEvenSellingPriceKobo({
+    unitCostKobo,
+    unitsPerOrder,
+    platformFeeRateBps,
+    otherCostPerOrderKobo,
+    otherCostPerUnitKobo,
+  });
 
   return {
     unitCostKobo,
@@ -221,6 +308,8 @@ export function calculateSmartProfitOptionAKobo(
     monthlyUnits,
     unitsPerOrder,
     platformFeeRateBps,
+    otherCostPerOrderKobo,
+    otherCostPerUnitKobo,
     gatewayFeeEstimated: true,
     perOrderSellingKobo,
     perOrderCostKobo,
@@ -228,18 +317,110 @@ export function calculateSmartProfitOptionAKobo(
     perOrderGatewayFeeKobo,
     perOrderTotalFeesKobo,
     perOrderNetProfitKobo,
+    perOrderAdditionalCostKobo,
+    perOrderAdjustedNetProfitKobo,
     monthlyGrossRevenueKobo,
     monthlySupplierCostKobo,
     monthlyPlatformFeesKobo,
     monthlyGatewayFeesKobo,
     monthlyTotalFeesKobo,
     monthlyNetProfitKobo,
+    monthlyAdditionalCostKobo,
+    monthlyAdjustedNetProfitKobo,
     unitMarginKobo,
+    adjustedUnitMarginKobo,
     netMarginPercent,
+    adjustedNetMarginPercent,
     markupPercent,
     breakEvenUnitPriceKobo,
+    adjustedBreakEvenUnitPriceKobo,
     isViable: perOrderNetProfitKobo > 0,
+    isAdjustedViable: perOrderAdjustedNetProfitKobo > 0,
   };
+}
+
+export function computeCustomTargetMarginScenario(params: {
+  unitCostKobo: number;
+  targetNetMarginPercent: number;
+  monthlyUnits?: number;
+  unitsPerOrder?: number;
+  platformFeeRateBps?: number;
+  otherCostPerOrderKobo?: number;
+  otherCostPerUnitKobo?: number;
+}): CustomTargetMarginScenarioResult {
+  const clampedTarget = Math.max(
+    1,
+    Math.min(75, Number.isFinite(params.targetNetMarginPercent) ? params.targetNetMarginPercent : 20),
+  );
+  const recommendedUnitPriceKobo = findTargetMarginSellingPriceKobo({
+    unitCostKobo: params.unitCostKobo,
+    targetNetMarginPercent: clampedTarget,
+    unitsPerOrder: params.unitsPerOrder,
+    platformFeeRateBps: params.platformFeeRateBps,
+    otherCostPerOrderKobo: params.otherCostPerOrderKobo,
+    otherCostPerUnitKobo: params.otherCostPerUnitKobo,
+  });
+
+  const simulation = calculateSmartProfitOptionAKobo({
+    unitCostKobo: params.unitCostKobo,
+    unitSellingPriceKobo: recommendedUnitPriceKobo,
+    monthlyUnits: params.monthlyUnits ?? 30,
+    unitsPerOrder: params.unitsPerOrder ?? 1,
+    platformFeeRateBps: params.platformFeeRateBps,
+    otherCostPerOrderKobo: params.otherCostPerOrderKobo,
+    otherCostPerUnitKobo: params.otherCostPerUnitKobo,
+  });
+
+  return {
+    targetNetMarginPercent: Math.round(clampedTarget * 10) / 10,
+    recommendedUnitPriceKobo,
+    marketPriceKobo: null,
+    marketPriceStatus: 'not_connected',
+    marketPriceNote:
+      'No verified external market-price feed is connected. Targets are calculated from Option A fees and entered costs.',
+    simulation,
+  };
+}
+
+export function evaluateMultiPriceScenariosKobo(params: {
+  unitCostKobo: number;
+  candidatePrices: Array<{
+    label: string;
+    targetMarginPercent?: number | null;
+    unitSellingPriceKobo: number;
+  }>;
+  unitsPerOrder?: number;
+  platformFeeRateBps?: number;
+  otherCostPerOrderKobo?: number;
+  otherCostPerUnitKobo?: number;
+}): SellingPriceScenarioPoint[] {
+  return params.candidatePrices.map((cand) => {
+    const sim = calculateSmartProfitOptionAKobo({
+      unitCostKobo: params.unitCostKobo,
+      unitSellingPriceKobo: cand.unitSellingPriceKobo,
+      monthlyUnits: params.unitsPerOrder ?? 1,
+      unitsPerOrder: params.unitsPerOrder ?? 1,
+      platformFeeRateBps: params.platformFeeRateBps,
+      otherCostPerOrderKobo: params.otherCostPerOrderKobo,
+      otherCostPerUnitKobo: params.otherCostPerUnitKobo,
+    });
+    return {
+      label: cand.label,
+      targetMarginPercent: cand.targetMarginPercent ?? null,
+      unitSellingPriceKobo: sim.unitSellingPriceKobo,
+      perOrderSellingKobo: sim.perOrderSellingKobo,
+      perOrderCostKobo: sim.perOrderCostKobo,
+      perOrderPlatformFeeKobo: sim.perOrderPlatformFeeKobo,
+      perOrderGatewayFeeKobo: sim.perOrderGatewayFeeKobo,
+      perOrderAdditionalCostKobo: sim.perOrderAdditionalCostKobo,
+      perOrderNetProfitKobo: sim.perOrderNetProfitKobo,
+      perOrderAdjustedNetProfitKobo: sim.perOrderAdjustedNetProfitKobo,
+      netMarginPercent: sim.netMarginPercent,
+      adjustedNetMarginPercent: sim.adjustedNetMarginPercent,
+      isCheckoutViable: sim.isViable,
+      isAdjustedViable: sim.isAdjustedViable,
+    };
+  });
 }
 
 function roundCurrency(value: number): number {

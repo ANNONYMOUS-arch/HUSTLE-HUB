@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Globe,
   Package,
   Receipt,
   RefreshCw,
@@ -37,6 +38,13 @@ import {
 } from '../lib/orders';
 import { formatKoboAsNaira } from '../lib/payments';
 import { useRouter } from '../lib/RouterContext';
+import { VIRTUAL_NUMBER_COUNTRIES } from '../data/virtualNumberCountries';
+import {
+  VIRTUAL_NUMBER_SERVICES,
+  VIRTUAL_NUMBER_TYPE_LABELS,
+  type VirtualNumberServiceCode,
+  type VirtualNumberType,
+} from '../lib/virtualNumbers';
 
 function getOrderStatusBadge(status: OrderStatus): {
   label: string;
@@ -84,6 +92,7 @@ export function CustomerOrdersPage() {
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [refundReason, setRefundReason] = useState('');
   const [submittingRefund, setSubmittingRefund] = useState(false);
+  const [cancellingVn, setCancellingVn] = useState(false);
   const [feedback, setFeedback] = useState<{
     tone: 'info' | 'success' | 'error';
     text: string;
@@ -94,6 +103,48 @@ export function CustomerOrdersPage() {
   const queryStoreSlug = urlParams.get('store')?.trim() || storeDraft?.storeSlug || '';
   const queryTrackingToken = urlParams.get('trk')?.trim() || '';
   const [referralCode, setReferralCode] = useState(() => urlParams.get('ref')?.trim().toUpperCase() || '');
+
+  // M10 Virtual Numbers Corridor Selection & Checkout Idempotency
+  const [vnIso, setVnIso] = useState(() => urlParams.get('vnIso')?.trim().toUpperCase() || 'US');
+  const [vnService, setVnService] = useState<VirtualNumberServiceCode>(() => {
+    const raw = urlParams.get('vnService')?.trim() as VirtualNumberServiceCode | undefined;
+    return raw && VIRTUAL_NUMBER_SERVICES.some((s) => s.serviceCode === raw)
+      ? raw
+      : 'whatsapp_business';
+  });
+  const [vnType, setVnType] = useState<VirtualNumberType>(() => {
+    const raw = urlParams.get('vnType')?.trim() as VirtualNumberType | undefined;
+    return raw && raw in VIRTUAL_NUMBER_TYPE_LABELS ? raw : 'local';
+  });
+  const [vnCheckBusy, setVnCheckBusy] = useState(false);
+  const [vnCheckStatus, setVnCheckStatus] = useState<{
+    verified: boolean;
+    available: boolean;
+    statusReason: string;
+    sellingPriceKobo: number | null;
+    platformFeeKobo: number;
+    gatewayFeeKobo: number;
+    isDemoData: boolean;
+  } | null>(null);
+  const [attemptKey, setAttemptKey] = useState(
+    () => `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+  );
+
+  useEffect(() => {
+    const qProd = urlParams.get('productId')?.trim();
+    const qIso = urlParams.get('vnIso')?.trim().toUpperCase();
+    const qSvc = urlParams.get('vnService')?.trim() as VirtualNumberServiceCode | undefined;
+    const qType = urlParams.get('vnType')?.trim() as VirtualNumberType | undefined;
+    if (qProd) setSelectedProductId(qProd);
+    if (qIso) setVnIso(qIso);
+    if (qSvc && VIRTUAL_NUMBER_SERVICES.some((s) => s.serviceCode === qSvc)) setVnService(qSvc);
+    if (qType && qType in VIRTUAL_NUMBER_TYPE_LABELS) setVnType(qType);
+  }, [urlParams]);
+
+  const regenerateAttemptKey = useCallback(() => {
+    setAttemptKey(`chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+  }, []);
+
   const [storeNotice, setStoreNotice] = useState<{
     title: string;
     message: string;
@@ -182,6 +233,67 @@ export function CustomerOrdersPage() {
     return Math.round((selectedProduct.supplierCostKobo * (100 + markup)) / 100);
   }, [selectedProduct, storeDraft?.defaultMarkupPercent]);
 
+  const isVirtualNumberProduct = selectedProduct?.category === 'Virtual numbers';
+
+  const handleVerifyVnCorridor = useCallback(async () => {
+    if (!isVirtualNumberProduct) return;
+    setVnCheckBusy(true);
+    try {
+      const token = await getIdToken();
+      if (!token) return;
+      const res = await apiRequest<{
+        verified: boolean;
+        available: boolean;
+        statusReason: string;
+        isDemoData: boolean;
+        numberType: VirtualNumberType;
+        pricing: {
+          resellerSellingPriceKobo: number;
+          platformFeeKobo: number;
+          gatewayFeeKobo: number;
+        } | null;
+      }>('/api/v1/virtual-numbers/check-availability', {
+        method: 'POST',
+        idToken: token,
+        body: {
+          isoCode: vnIso,
+          serviceCode: vnService,
+          numberType: vnType,
+        },
+      });
+      setVnType(res.numberType);
+      setVnCheckStatus({
+        verified: res.verified,
+        available: res.available,
+        statusReason: res.statusReason,
+        sellingPriceKobo: res.pricing?.resellerSellingPriceKobo ?? null,
+        platformFeeKobo: res.pricing?.platformFeeKobo ?? 0,
+        gatewayFeeKobo: res.pricing?.gatewayFeeKobo ?? 0,
+        isDemoData: res.isDemoData,
+      });
+    } catch (err) {
+      setVnCheckStatus({
+        verified: false,
+        available: false,
+        statusReason: err instanceof Error ? err.message : 'Unable to check corridor.',
+        sellingPriceKobo: null,
+        platformFeeKobo: 0,
+        gatewayFeeKobo: 0,
+        isDemoData: false,
+      });
+    } finally {
+      setVnCheckBusy(false);
+    }
+  }, [getIdToken, isVirtualNumberProduct, vnIso, vnService, vnType]);
+
+  useEffect(() => {
+    if (isVirtualNumberProduct && subscriptionEntitlements?.canCreateNewSales) {
+      void handleVerifyVnCorridor();
+    } else {
+      setVnCheckStatus(null);
+    }
+  }, [handleVerifyVnCorridor, isVirtualNumberProduct, subscriptionEntitlements?.canCreateNewSales]);
+
   const handlePlaceSandboxOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProduct) return;
@@ -190,22 +302,36 @@ export function CustomerOrdersPage() {
     try {
       const token = await getIdToken();
       if (!token) throw new Error('Session expired. Please sign in again.');
-      const res = await apiRequest<{ order: OrderRecord }>('/api/v1/orders/checkout', {
-        method: 'POST',
-        idToken: token,
-        body: {
-          productId: selectedProduct.productId,
-          quantity,
-          customerName: customerName.trim() || undefined,
-          trackingToken: queryTrackingToken || undefined,
-          referralCode: referralCode.trim() || undefined,
+      const res = await apiRequest<{ order: OrderRecord; idempotent?: boolean }>(
+        '/api/v1/orders/checkout',
+        {
+          method: 'POST',
+          idToken: token,
+          body: {
+            productId: selectedProduct.productId,
+            quantity,
+            customerName: customerName.trim() || undefined,
+            trackingToken: queryTrackingToken || undefined,
+            referralCode: referralCode.trim() || undefined,
+            idempotencyKey: attemptKey,
+            ...(isVirtualNumberProduct
+              ? {
+                  virtualNumberSelection: {
+                    isoCode: vnIso,
+                    serviceCode: vnService,
+                    numberType: vnType,
+                  },
+                }
+              : {}),
+          },
         },
-      });
+      );
       setFeedback({
         tone: 'success',
         text: `Sandbox order ${res.order.orderId} created (${formatKoboAsNaira(res.order.totalAmountKobo)}). Confirm sandbox payment below.`,
       });
       setActionOrder(res.order);
+      regenerateAttemptKey();
       await loadData();
     } catch (err) {
       setFeedback({
@@ -282,6 +408,36 @@ export function CustomerOrdersPage() {
       });
     } finally {
       setSubmittingRefund(false);
+    }
+  };
+
+  const handleCancelVirtualNumberReservation = async (orderId: string) => {
+    setCancellingVn(true);
+    setFeedback(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Session expired. Please sign in again.');
+      const res = await apiRequest<{ order: OrderRecord }>(
+        `/api/v1/orders/${orderId}/virtual-number/cancel`,
+        {
+          method: 'POST',
+          idToken: token,
+          body: { reason: 'Cancelled before live activation in customer order view' },
+        },
+      );
+      setActionOrder(res.order);
+      setFeedback({
+        tone: 'info',
+        text: `Virtual number reservation cancelled safely before activation for order ${orderId}.`,
+      });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Unable to cancel reservation.',
+      });
+    } finally {
+      setCancellingVn(false);
     }
   };
 
@@ -365,7 +521,10 @@ export function CustomerOrdersPage() {
                   <select
                     id="order-product-select"
                     value={selectedProductId}
-                    onChange={(e) => setSelectedProductId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedProductId(e.target.value);
+                      regenerateAttemptKey();
+                    }}
                     className="w-full rounded-[10px] border border-[#E5E5E0] bg-white px-3 py-2.5 text-sm text-[#0D0F12] focus:outline-none focus:border-[#0D0F12]"
                   >
                     {catalogProducts.map((p) => (
@@ -376,6 +535,88 @@ export function CustomerOrdersPage() {
                   </select>
                 </div>
 
+                {isVirtualNumberProduct && (
+                  <div className="rounded-[12px] border border-[#E5E5E0] bg-[#F8F8F6] p-3.5 space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[#0D0F12] inline-flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5" /> Virtual Number Corridor
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => navigate('/marketplace?tab=virtual-numbers')}
+                        className="font-semibold text-[#0D0F12] underline cursor-pointer"
+                      >
+                        Browse All 138 Countries
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <label htmlFor="vn-country-select" className="block font-medium text-[#0D0F12]">
+                          Country ({VIRTUAL_NUMBER_COUNTRIES.length} ISO)
+                        </label>
+                        <select
+                          id="vn-country-select"
+                          value={vnIso}
+                          onChange={(e) => {
+                            setVnIso(e.target.value);
+                            regenerateAttemptKey();
+                          }}
+                          className="w-full rounded-[8px] border border-[#E5E5E0] bg-white px-2.5 py-2 text-xs text-[#0D0F12]"
+                        >
+                          {VIRTUAL_NUMBER_COUNTRIES.map((c) => (
+                            <option key={c.isoCode} value={c.isoCode}>
+                              {c.flag} {c.countryName} ({c.dialCode})
+                              {c.isDemoSeedCorridor ? ' · Demo' : ' · Pending'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="vn-service-select" className="block font-medium text-[#0D0F12]">
+                          Service
+                        </label>
+                        <select
+                          id="vn-service-select"
+                          value={vnService}
+                          onChange={(e) => {
+                            setVnService(e.target.value as VirtualNumberServiceCode);
+                            regenerateAttemptKey();
+                          }}
+                          className="w-full rounded-[8px] border border-[#E5E5E0] bg-white px-2.5 py-2 text-xs text-[#0D0F12]"
+                        >
+                          {VIRTUAL_NUMBER_SERVICES.map((svc) => (
+                            <option key={svc.serviceCode} value={svc.serviceCode}>
+                              {svc.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[#525866]">
+                        {vnCheckBusy
+                          ? 'Checking server availability...'
+                          : vnCheckStatus?.statusReason || 'Verify server corridor status'}
+                      </span>
+                      <Badge
+                        tone={
+                          vnCheckStatus?.available
+                            ? 'emerald'
+                            : vnCheckBusy
+                              ? 'yellow'
+                              : 'red'
+                        }
+                      >
+                        {vnCheckStatus?.available
+                          ? 'Available (Demo)'
+                          : vnCheckBusy
+                            ? 'Checking...'
+                            : 'Unavailable'}
+                      </Badge>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-3">
                   <Input
                     label="Quantity"
@@ -383,7 +624,10 @@ export function CustomerOrdersPage() {
                     min={1}
                     max={50}
                     value={quantity}
-                    onChange={(e) => setQuantity(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                    onChange={(e) => {
+                      setQuantity(Math.max(1, Math.min(50, Number(e.target.value) || 1)));
+                      regenerateAttemptKey();
+                    }}
                   />
                   <Input
                     label="Customer Name"
@@ -406,17 +650,26 @@ export function CustomerOrdersPage() {
                 />
 
                 {selectedProduct && (() => {
-                  const estTotalKobo = estimatedUnitPriceKobo * quantity;
-                  const estPlatformFeeKobo = Math.round((estTotalKobo * (selectedProduct.platformFeeRateBps || 250)) / 10000);
+                  const unitPriceKobo =
+                    isVirtualNumberProduct && vnCheckStatus?.sellingPriceKobo
+                      ? vnCheckStatus.sellingPriceKobo
+                      : estimatedUnitPriceKobo;
+                  const estTotalKobo = unitPriceKobo * quantity;
+                  const estPlatformFeeKobo = Math.round(
+                    (estTotalKobo * (selectedProduct.platformFeeRateBps || 250)) / 10000,
+                  );
                   const estGatewayFeeKobo = estimatePaystackGatewayFeeKobo(estTotalKobo);
                   const estCostTotalKobo = selectedProduct.supplierCostKobo * quantity;
-                  const coversBothFees = estTotalKobo >= estCostTotalKobo + estPlatformFeeKobo + estGatewayFeeKobo;
+                  const coversBothFees =
+                    isVirtualNumberProduct && vnCheckStatus?.sellingPriceKobo
+                      ? true
+                      : estTotalKobo >= estCostTotalKobo + estPlatformFeeKobo + estGatewayFeeKobo;
                   return (
                     <div className="rounded-[12px] bg-[#F8F8F6] border border-[#E5E5E0] p-3.5 space-y-2 text-xs">
                       <div className="flex justify-between">
                         <span className="text-[#525866]">Storefront Unit Price</span>
                         <span className="font-mono font-semibold text-[#0D0F12] tabular-nums">
-                          {formatKoboAsNaira(estimatedUnitPriceKobo)}
+                          {formatKoboAsNaira(unitPriceKobo)}
                         </span>
                       </div>
                       <div className="flex justify-between">
@@ -462,13 +715,18 @@ export function CustomerOrdersPage() {
                     type="submit"
                     variant="primary"
                     fullWidth
-                    disabled={Boolean(selectedProduct && !selectedProduct.eligibleForCaller)}
+                    disabled={
+                      Boolean(selectedProduct && !selectedProduct.eligibleForCaller) ||
+                      (isVirtualNumberProduct && vnCheckStatus !== null && !vnCheckStatus.available)
+                    }
                     isLoading={placingOrder}
                     leftIcon={<ShoppingBag className="w-4 h-4" />}
                   >
                     {selectedProduct && !selectedProduct.eligibleForCaller
                       ? 'Pro Plan Required to Purchase'
-                      : 'Create Sandbox Order'}
+                      : isVirtualNumberProduct && vnCheckStatus && !vnCheckStatus.available
+                        ? 'Selected Corridor Unavailable'
+                        : 'Create Sandbox Order'}
                   </Button>
                 ) : (
                   <Button
@@ -523,6 +781,13 @@ export function CustomerOrdersPage() {
                           <p className="text-xs text-[#525866]">
                             {ord.storeName} · Payment: {ord.paymentStatus} · Fulfilment: {ord.fulfilmentStatus}
                           </p>
+                          {ord.virtualNumberSelection && (
+                            <p className="text-[11px] font-mono text-[#0D0F12]">
+                              {ord.virtualNumberSelection.countryName} ({ord.virtualNumberSelection.dialCode}) ·{' '}
+                              {ord.virtualNumberSelection.serviceLabel} ·{' '}
+                              {ord.virtualNumberSelection.availabilityMode === 'demo_sandbox' ? 'Demo Corridor' : 'Live'}
+                            </p>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-3 shrink-0">
@@ -600,6 +865,25 @@ export function CustomerOrdersPage() {
                   {storeDraft?.contactEmail || userProfile?.email || 'support@hustlehub.app'}
                 </span>
               </div>
+              {actionOrder.virtualNumberSelection && (
+                <>
+                  <div className="py-2 flex justify-between">
+                    <span className="text-[#525866]">Virtual Number Corridor</span>
+                    <span className="font-semibold text-[#0D0F12]">
+                      {actionOrder.virtualNumberSelection.countryName} (
+                      {actionOrder.virtualNumberSelection.dialCode}) ·{' '}
+                      {actionOrder.virtualNumberSelection.serviceLabel}
+                    </span>
+                  </div>
+                  <div className="py-2 flex justify-between">
+                    <span className="text-[#525866]">Sandbox Reservation / Preview</span>
+                    <span className="font-mono text-[#0D0F12]">
+                      {actionOrder.virtualNumberSelection.demoPreviewIdentifier ||
+                        actionOrder.virtualNumberSelection.reservationId}
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
 
             {actionOrder.orderStatus === 'pending_payment' && (
@@ -629,6 +913,23 @@ export function CustomerOrdersPage() {
                 </div>
               </div>
             )}
+
+            {actionOrder.virtualNumberSelection?.reservationId &&
+              (actionOrder.orderStatus === 'pending_payment' || actionOrder.orderStatus === 'paid') && (
+                <div className="rounded-[12px] bg-[#F8F8F6] border border-[#E5E5E0] p-3.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-[#525866]">
+                    Cancel Virtual Number reservation safely before live activation:
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    isLoading={cancellingVn}
+                    onClick={() => void handleCancelVirtualNumberReservation(actionOrder.orderId)}
+                  >
+                    Cancel Reservation
+                  </Button>
+                </div>
+              )}
 
             {isOrderEligibleForRefund(actionOrder) && (
               <div className="rounded-[12px] bg-[#F8F8F6] border border-[#E5E5E0] p-3.5 space-y-2.5">

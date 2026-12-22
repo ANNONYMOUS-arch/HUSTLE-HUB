@@ -28,6 +28,7 @@ import {
 } from '../data/landingContent';
 import {
   BILLING_PERIOD_OPTIONS,
+  calculateIntroMonthlyPricing,
   calculatePlanPricing,
   PLAN_DEFINITIONS,
   PRO_MONTHLY_PRICE_NAIRA,
@@ -211,6 +212,20 @@ test('M1.3 official subscription pricing matches confirmed Starter and Pro total
   assert.ok(PLAN_DEFINITIONS.starter.features.includes('Virtual numbers.'));
   assert.ok(PLAN_DEFINITIONS.starter.features.includes('Mobile airtime and data.'));
   assert.ok(PLAN_DEFINITIONS.pro.features.includes('Smart Profit Engine.'));
+
+  const starterIntro = calculateIntroMonthlyPricing('starter');
+  assert.equal(starterIntro.regularMonthlyNaira, 5000);
+  assert.equal(starterIntro.discountNaira, 750);
+  assert.equal(starterIntro.firstMonthTotalNaira, 4250);
+  assert.equal(starterIntro.renewalMonthlyNaira, 5000);
+  assert.equal(starterIntro.formattedFirstMonthTotal, '₦4,250');
+
+  const proIntro = calculateIntroMonthlyPricing('pro');
+  assert.equal(proIntro.regularMonthlyNaira, 18000);
+  assert.equal(proIntro.discountNaira, 2700);
+  assert.equal(proIntro.firstMonthTotalNaira, 15300);
+  assert.equal(proIntro.renewalMonthlyNaira, 18000);
+  assert.equal(proIntro.formattedFirstMonthTotal, '₦15,300');
 });
 
 test('Part K Customer Needs cards match required titles, statements, and plan access badges', () => {

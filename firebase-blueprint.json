@@ -266,6 +266,11 @@
         "liveChargeExecuted": { "type": "boolean" },
         "currency": { "type": "string", "enum": ["NGN"] },
         "amountKobo": { "type": "integer" },
+        "originalAmountKobo": { "type": "integer" },
+        "discountAmountKobo": { "type": "integer" },
+        "renewalAmountKobo": { "type": "integer" },
+        "introPromoApplied": { "type": "boolean" },
+        "introPromoCode": { "type": "string", "minLength": 0, "maxLength": 40 },
         "status": { "type": "string", "enum": ["pending", "successful", "failed", "expired", "refunded"] },
         "idempotencyKey": { "type": "string", "minLength": 6, "maxLength": 80 },
         "serverVerified": { "type": "boolean" },
@@ -309,6 +314,12 @@
         "liveBillingActive": { "type": "boolean" },
         "lastPaymentRef": { "type": "string", "minLength": 8, "maxLength": 80 },
         "amountKobo": { "type": "integer" },
+        "originalAmountKobo": { "type": "integer" },
+        "discountAmountKobo": { "type": "integer" },
+        "renewalAmountKobo": { "type": "integer" },
+        "introPromoApplied": { "type": "boolean" },
+        "introPromoCode": { "type": "string", "minLength": 0, "maxLength": 40 },
+        "introPromoRedeemed": { "type": "boolean" },
         "currency": { "type": "string", "enum": ["NGN"] },
         "startedAt": { "type": "string", "minLength": 0, "maxLength": 64 },
         "expiresAt": { "type": "string", "minLength": 0, "maxLength": 64 },
@@ -327,6 +338,39 @@
         "currency",
         "startedAt",
         "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PromoRedemptionRecord": {
+      "title": "PromoRedemptionRecord",
+      "description": "Immutable first-month introductory promotion redemption ledger keyed by hashed normalized email (zero raw PII).",
+      "type": "object",
+      "properties": {
+        "redemptionKey": { "type": "string", "minLength": 8, "maxLength": 80 },
+        "promoCode": { "type": "string", "enum": ["FIRST_MONTH_15"] },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "emailHash": { "type": "string", "minLength": 32, "maxLength": 64 },
+        "planId": { "type": "string", "enum": ["starter", "pro"] },
+        "paymentRef": { "type": "string", "minLength": 8, "maxLength": 80 },
+        "originalAmountKobo": { "type": "integer" },
+        "discountAmountKobo": { "type": "integer" },
+        "discountedAmountKobo": { "type": "integer" },
+        "redeemedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "redemptionKey",
+        "promoCode",
+        "uid",
+        "emailHash",
+        "planId",
+        "paymentRef",
+        "originalAmountKobo",
+        "discountAmountKobo",
+        "discountedAmountKobo",
+        "redeemedAt",
         "createdAt",
         "updatedAt"
       ]
@@ -507,6 +551,11 @@
         "referralCode": { "type": "string", "minLength": 0, "maxLength": 40 },
         "referrerUid": { "type": "string", "minLength": 0, "maxLength": 128 },
         "referrerEmail": { "type": "string", "minLength": 0, "maxLength": 254 },
+        "virtualNumberSelection": {
+          "type": "object",
+          "description": "Optional country, service, number type, and sandbox reservation metadata for Virtual Number orders."
+        },
+        "idempotencyKey": { "type": "string", "minLength": 4, "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -923,6 +972,76 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "VirtualNumberOfferingRecord": {
+      "title": "VirtualNumberOfferingRecord",
+      "description": "Protected supplier-submitted per-country/service virtual number wholesale offering (supplier cost strictly hidden from public endpoints).",
+      "type": "object",
+      "properties": {
+        "offeringId": { "type": "string", "minLength": 3, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isoCode": { "type": "string", "minLength": 2, "maxLength": 2, "pattern": "^[A-Z]{2}$" },
+        "countryName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "serviceCode": {
+          "type": "string",
+          "enum": ["whatsapp_business", "telegram", "sms_verification", "voice_business", "ecommerce_otp"]
+        },
+        "numberType": { "type": "string", "enum": ["local", "mobile", "toll_free", "otp_verification"] },
+        "availabilityStatus": {
+          "type": "string",
+          "enum": ["available", "temporarily_unavailable", "unsupported", "supplier_integration_pending"]
+        },
+        "supplierCostKobo": { "type": "integer" },
+        "suggestedSellingPriceKobo": { "type": "integer" },
+        "estimatedFulfilmentTime": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "isDemoData": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending_approval", "active", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "offeringId",
+        "supplierId",
+        "isoCode",
+        "countryName",
+        "serviceCode",
+        "numberType",
+        "availabilityStatus",
+        "supplierCostKobo",
+        "suggestedSellingPriceKobo",
+        "estimatedFulfilmentTime",
+        "isDemoData",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SuspendedSupplierRecord": {
+      "title": "SuspendedSupplierRecord",
+      "description": "Lightweight non-PII operational barrier indicating whether a supplier is currently suspended and tracking batched product deactivation progress.",
+      "type": "object",
+      "properties": {
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "suspended": { "type": "boolean" },
+        "deactivationComplete": { "type": "boolean" },
+        "totalProducts": { "type": "integer" },
+        "deactivatedProducts": { "type": "integer" },
+        "remainingActiveProducts": { "type": "integer" },
+        "operationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "supplierId",
+        "suspended",
+        "deactivationComplete",
+        "totalProducts",
+        "deactivatedProducts",
+        "remainingActiveProducts",
+        "operationId",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -950,6 +1069,10 @@
       "schema": { "$ref": "#/entities/SubscriptionRecord" },
       "description": "Sandbox subscription entitlement records bound to verified payment records."
     },
+    "/promoRedemptions/{redemptionKey}": {
+      "schema": { "$ref": "#/entities/PromoRedemptionRecord" },
+      "description": "Immutable first-month promotional redemption records preventing repeated redemption via cancellation or re-registration."
+    },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLogRecord" },
       "description": "Append-only operational audit trail."
@@ -957,6 +1080,10 @@
     "/suppliers/{supplierId}": {
       "schema": { "$ref": "#/entities/SupplierProfile" },
       "description": "Supplier profiles with admin-gated approval and isolated contact info."
+    },
+    "/suspendedSuppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/SuspendedSupplierRecord" },
+      "description": "Non-PII supplier suspension barrier readable by verified users and writable only by admins."
     },
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/CatalogProductRecord" },
@@ -1017,6 +1144,10 @@
     "/referrals/{referralId}": {
       "schema": { "$ref": "#/entities/ReferralRecord" },
       "description": "Attributed referral rewards and anti-abuse / refund statuses."
+    },
+    "/virtualNumberOfferings/{offeringId}": {
+      "schema": { "$ref": "#/entities/VirtualNumberOfferingRecord" },
+      "description": "Protected supplier per-country virtual number offerings accessible only to admins and owning suppliers."
     }
   }
 }

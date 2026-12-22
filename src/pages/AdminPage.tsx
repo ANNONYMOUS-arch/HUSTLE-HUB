@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, ClipboardList, RefreshCw, RotateCcw, ShieldCheck, Store, Users, XCircle } from 'lucide-react';
-import { Alert, Badge, Button, Card, CardBody, CardHeader, PageHeader } from '../design-system';
+import { Ban, Check, ClipboardList, RefreshCw, RotateCcw, ShieldCheck, Store, Users, XCircle } from 'lucide-react';
+import { Alert, Badge, Button, Card, CardBody, CardHeader, Modal, PageHeader } from '../design-system';
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { useAuth } from '../lib/AuthContext';
 import type { PublicCatalogProduct, SupplierProfile } from '../lib/catalog';
@@ -25,6 +25,7 @@ export function AdminPage() {
   const { navigate } = useRouter();
   const { getIdToken } = useAuth();
   const [serverVerifiedAdmin, setServerVerifiedAdmin] = useState(false);
+  const [adminAuthority, setAdminAuthority] = useState<'admin_marker' | 'bootstrap_email' | 'none'>('none');
   const [suppliers, setSuppliers] = useState<SupplierProfile[]>([]);
   const [products, setProducts] = useState<PublicCatalogProduct[]>([]);
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
@@ -34,6 +35,10 @@ export function AdminPage() {
   const [loadingModeration, setLoadingModeration] = useState(true);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  // M11 Phase 1 Supplier Suspension dialog state
+  const [suspendTarget, setSuspendTarget] = useState<SupplierProfile | null>(null);
+  const [suspendReason, setSuspendReason] = useState('');
 
   // Admin M6 Manual Adjustment inputs
   const [adjResellerId, setAdjResellerId] = useState('');
@@ -46,8 +51,12 @@ export function AdminPage() {
     try {
       const token = await getIdToken();
       if (!token) return;
-      await apiRequest('/api/v1/admin/overview', { idToken: token });
+      const overview = await apiRequest<{
+        status: string;
+        adminAuthority?: 'admin_marker' | 'bootstrap_email' | 'none';
+      }>('/api/v1/admin/overview', { idToken: token });
       setServerVerifiedAdmin(true);
+      setAdminAuthority(overview.adminAuthority ?? 'none');
 
       const [modRes, refRes, wdRes, m8RefRes] = await Promise.all([
         apiRequest<{
@@ -84,19 +93,34 @@ export function AdminPage() {
 
   const handleReviewSupplier = async (
     supplierId: string,
-    decision: 'approved' | 'rejected',
+    decision: 'approved' | 'rejected' | 'suspended',
+    reviewNotes?: string,
   ) => {
     setActionBusyId(supplierId);
     setFeedback(null);
     try {
       const token = await getIdToken();
       if (!token) return;
-      await apiRequest(`/api/v1/admin/suppliers/${supplierId}/review`, {
+      const res = await apiRequest<{
+        deactivatedProductCount?: number;
+      }>(`/api/v1/admin/suppliers/${supplierId}/review`, {
         method: 'POST',
         idToken: token,
-        body: { decision, reviewNotes: `Admin set supplier to ${decision}` },
+        body: {
+          decision,
+          reviewNotes: reviewNotes?.trim() || `Admin set supplier to ${decision}`,
+        },
       });
-      setFeedback(`Supplier ${supplierId} marked as ${decision}.`);
+      if (decision === 'suspended') {
+        const pausedCount = res.deactivatedProductCount ?? 0;
+        setFeedback(
+          `Supplier ${supplierId} suspended. Paused ${pausedCount} active listing(s). Historical orders remain unchanged.`,
+        );
+        setSuspendTarget(null);
+        setSuspendReason('');
+      } else {
+        setFeedback(`Supplier ${supplierId} marked as ${decision}.`);
+      }
       await loadAdminWorkspace();
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Unable to review supplier.');
@@ -267,8 +291,12 @@ export function AdminPage() {
               >
                 Refresh
               </Button>
-              <Badge tone={serverVerifiedAdmin ? 'emerald' : 'yellow'}>
-                {serverVerifiedAdmin ? 'Admin Session Verified' : 'Admin Gate Active'}
+              <Badge tone={serverVerifiedAdmin ? (adminAuthority === 'admin_marker' ? 'emerald' : 'yellow') : 'yellow'}>
+                {serverVerifiedAdmin
+                  ? adminAuthority === 'admin_marker'
+                    ? 'Admin Marker Verified'
+                    : 'Bootstrap Admin Session'
+                  : 'Admin Gate Active'}
               </Badge>
             </div>
           }
@@ -370,7 +398,7 @@ export function AdminPage() {
                             tone={
                               sup.approvalStatus === 'approved'
                                 ? 'emerald'
-                                : sup.approvalStatus === 'rejected'
+                                : sup.approvalStatus === 'rejected' || sup.approvalStatus === 'suspended'
                                   ? 'red'
                                   : 'yellow'
                             }
@@ -387,6 +415,18 @@ export function AdminPage() {
                             onClick={() => void handleReviewSupplier(sup.supplierId, 'approved')}
                           >
                             Approve
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={actionBusyId === sup.supplierId || sup.approvalStatus === 'suspended'}
+                            leftIcon={<Ban className="w-3.5 h-3.5" />}
+                            onClick={() => {
+                              setSuspendTarget(sup);
+                              setSuspendReason('');
+                            }}
+                          >
+                            Suspend
                           </Button>
                           <Button
                             size="sm"
@@ -827,6 +867,61 @@ export function AdminPage() {
           </CardBody>
         </Card>
       </div>
+
+      <Modal
+        isOpen={Boolean(suspendTarget)}
+        onClose={() => {
+          setSuspendTarget(null);
+          setSuspendReason('');
+        }}
+        title="Suspend Supplier Account"
+        description={
+          suspendTarget
+            ? `Suspending "${suspendTarget.businessName}" will immediately pause all active listings from this supplier and block new orders. Historical orders and financial records remain untouched.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setSuspendTarget(null);
+                setSuspendReason('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              isLoading={suspendTarget ? actionBusyId === suspendTarget.supplierId : false}
+              disabled={!suspendTarget || suspendReason.trim().length < 5}
+              onClick={() => {
+                if (suspendTarget) {
+                  void handleReviewSupplier(suspendTarget.supplierId, 'suspended', suspendReason);
+                }
+              }}
+            >
+              Confirm Suspension
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-2">
+          <label htmlFor="suspend-reason" className="block text-xs font-semibold text-[#0D0F12]">
+            Suspension reason (recorded in audit logs)
+          </label>
+          <textarea
+            id="suspend-reason"
+            rows={3}
+            value={suspendReason}
+            onChange={(e) => setSuspendReason(e.target.value)}
+            placeholder="Describe the compliance, SLA, or operational reason (min 5 characters)..."
+            className="w-full px-3 py-2 rounded-[10px] border border-[#E5E5E0] text-sm focus:outline-2 focus:outline-[#0D0F12]"
+          />
+        </div>
+      </Modal>
     </DashboardShell>
   );
 }

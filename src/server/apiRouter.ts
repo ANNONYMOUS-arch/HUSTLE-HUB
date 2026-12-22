@@ -12,17 +12,25 @@ import {
 } from './firebaseAuth.ts';
 import { createFirestoreRestClient, type FirestoreClient, type FirestoreCommitWrite } from './firestoreRest.ts';
 import {
+  executeSupplierSuspensionCascade,
+  loadSuspendedSupplierIds,
+  queryAllDocsPaginated,
+} from './supplierSuspension.ts';
+import {
   buildSandboxPaymentInstructions,
   computeServerVerificationProof,
   isSandboxPaymentMode,
   verifyPaystackWebhookSignature,
 } from './paystackSandbox.ts';
 import {
+  buildIntroPromoSummary,
   canTransitionPaymentStatus,
   computeSubscriptionExpiryIso,
   evaluateSubscriptionEntitlements,
   generateSubscriptionReference,
   getPlanPricingKobo,
+  INTRO_MONTHLY_PROMO_CODE,
+  normalizeEmailForPromo,
   PAYMENT_PROVIDER_COMPARISON,
   type PaymentChannel,
   type PaymentStatus,
@@ -52,6 +60,7 @@ import {
   type OrderPaymentStatus,
   type OrderRecord,
   type OrderStatus,
+  type VirtualNumberOrderSelection,
 } from '../lib/orders.ts';
 import {
   buildAdminAdjustmentLedgerTransaction,
@@ -123,8 +132,27 @@ import {
 } from '../lib/analytics.ts';
 import {
   calculateSmartProfitOptionAKobo,
+  computeCustomTargetMarginScenario,
   DEFAULT_OPTION_A_PLATFORM_FEE_BPS,
 } from '../lib/profitEngine.ts';
+import {
+  VIRTUAL_NUMBER_REGIONS,
+  type VirtualNumberRegion,
+} from '../data/virtualNumberCountries.ts';
+import {
+  buildVirtualNumberDirectoryList,
+  computeVirtualNumberPricingBreakdown,
+  filterAndPaginateVirtualNumberCountries,
+  getVirtualNumberCountryByIso,
+  type VirtualNumberAvailabilityStatus,
+  type VirtualNumberServiceCode,
+  type VirtualNumberType,
+} from '../lib/virtualNumbers.ts';
+import {
+  createVirtualNumberSupplierAdapter,
+  VirtualNumberSupplierError,
+  type VirtualNumberSupplierAdapter,
+} from './virtualNumbersSupplier.ts';
 
 export interface CreateApiV1RouterOptions {
   nodeEnv?: string;
@@ -132,6 +160,7 @@ export interface CreateApiV1RouterOptions {
   webhookSecret?: string;
   verifyToken?: VerifyTokenFn;
   firestoreClient?: FirestoreClient;
+  virtualNumberAdapter?: VirtualNumberSupplierAdapter;
 }
 
 const registerProfileSchema = z.object({
@@ -197,6 +226,7 @@ const supplierProductCreateSchema = z.object({
     .enum(['instant_digital', 'qr_activation', 'partner_seat', 'api_allocation'])
     .default('instant_digital'),
   estimatedFulfilmentTime: z.string().trim().min(2).max(64).default('Within 5 minutes'),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 const adminSupplierReviewSchema = z.object({
@@ -209,6 +239,18 @@ const adminProductReviewSchema = z.object({
   reviewNotes: z.string().trim().max(500).default(''),
 });
 
+const virtualNumberSelectionInputSchema = z.object({
+  isoCode: z.string().trim().length(2),
+  serviceCode: z.enum([
+    'whatsapp_business',
+    'telegram',
+    'sms_verification',
+    'voice_business',
+    'ecommerce_otp',
+  ]),
+  numberType: z.enum(['local', 'mobile', 'toll_free', 'otp_verification']).optional(),
+});
+
 const createOrderCheckoutSchema = z.object({
   storeId: z.string().trim().min(1).max(128).optional(),
   productId: z.string().trim().min(1).max(80),
@@ -216,6 +258,8 @@ const createOrderCheckoutSchema = z.object({
   customerName: z.string().trim().min(1).max(120).optional(),
   trackingToken: z.string().trim().max(80).optional(),
   referralCode: z.string().trim().max(40).optional(),
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
+  virtualNumberSelection: virtualNumberSelectionInputSchema.optional(),
 });
 
 const verifyOrderPaymentSchema = z.object({
@@ -342,21 +386,72 @@ const exportReportQuerySchema = analyticsQuerySchema.extend({
   type: z.enum(['pnl', 'products', 'marketing', 'customers_summary']).default('pnl'),
 });
 
+const smartProfitQuerySchema = analyticsQuerySchema.extend({
+  granularity: z.enum(['daily', 'weekly', 'monthly']).default('daily'),
+  otherCostPerOrderKobo: z.coerce.number().int().min(0).max(50_000_000).default(0),
+  otherCostPerUnitKobo: z.coerce.number().int().min(0).max(50_000_000).default(0),
+});
+
 const simulateProfitSchema = z.object({
   unitCostKobo: z.number().int().min(100).max(500_000_000),
   unitSellingPriceKobo: z.number().int().min(100).max(500_000_000),
   monthlyUnits: z.number().int().min(1).max(100_000).default(40),
   unitsPerOrder: z.number().int().min(1).max(50).default(1),
   platformFeeRateBps: z.number().int().min(0).max(5000).default(DEFAULT_OPTION_A_PLATFORM_FEE_BPS),
+  otherCostPerOrderKobo: z.number().int().min(0).max(50_000_000).default(0),
+  otherCostPerUnitKobo: z.number().int().min(0).max(50_000_000).default(0),
+  targetNetMarginPercent: z.number().min(1).max(75).optional(),
+});
+
+const virtualNumberCountriesQuerySchema = z.object({
+  search: z.string().trim().max(80).default(''),
+  region: z.string().trim().max(40).default('All'),
+  letter: z.string().trim().max(4).default('ALL'),
+  availability: z
+    .enum([
+      'all',
+      'available',
+      'temporarily_unavailable',
+      'unsupported',
+      'supplier_integration_pending',
+    ])
+    .default('all'),
+  popularOnly: z.enum(['true', 'false']).default('false'),
+  sortBy: z.enum(['popular', 'az']).default('popular'),
+  page: z.coerce.number().int().min(1).max(50).default(1),
+  pageSize: z.coerce.number().int().min(1).max(48).default(24),
+  audience: z.enum(['reseller', 'public']).default('reseller'),
+  storeId: z.string().trim().min(1).max(128).optional(),
+});
+
+const virtualNumberCheckSchema = z.object({
+  isoCode: z.string().trim().length(2),
+  serviceCode: z.enum([
+    'whatsapp_business',
+    'telegram',
+    'sms_verification',
+    'voice_business',
+    'ecommerce_otp',
+  ]),
+  numberType: z.enum(['local', 'mobile', 'toll_free', 'otp_verification']).optional(),
+  storeId: z.string().trim().min(1).max(128).optional(),
+  quantity: z.number().int().min(1).max(50).default(1),
+});
+
+const virtualNumberCancelSchema = z.object({
+  reason: z.string().trim().min(3).max(300).default('Cancelled before live supplier activation.'),
 });
 
 export function createApiV1Router(options: CreateApiV1RouterOptions = {}): express.Router {
   const router = express.Router();
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const virtualNumbersAdapter =
+    options.virtualNumberAdapter ?? createVirtualNumberSupplierAdapter();
   const processedWebhookEvents = new Set<string>();
   const withdrawalUserLocks = new Map<string, Promise<unknown>>();
   const withdrawalDocLocks = new Map<string, Promise<unknown>>();
   const refundDocLocks = new Map<string, Promise<unknown>>();
+  const checkoutIdempotencyLocks = new Map<string, Promise<unknown>>();
 
   const runWithKeyLock = async <T>(
     lockMap: Map<string, Promise<unknown>>,
@@ -457,18 +552,61 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
     });
   });
 
+  // Unified admin RBAC authority helper (M11 Phase 1).
+  // Primary authority: valid /admins/{uid} marker document.
+  // Bootstrap email fallback prevents accidental administrator lockout until
+  // live /admins/{uid} marker provisioning is confirmed.
+  const BOOTSTRAP_ADMIN_EMAIL = 'abdullahimoyo66@gmail.com';
+  type AdminAuthoritySource = 'admin_marker' | 'bootstrap_email' | 'none';
+
+  const isValidAdminMarkerDoc = (
+    marker: Record<string, unknown> | null,
+    expectedUid: string,
+  ): boolean => {
+    if (!marker) return false;
+    if (marker.uid !== expectedUid) return false;
+    if (typeof marker.grantedAt === 'string') {
+      return marker.grantedAt.trim().length >= 10 && !Number.isNaN(Date.parse(marker.grantedAt));
+    }
+    return false;
+  };
+
+  const evaluateAdminAccess = async (
+    caller: { uid: string; email: string; emailVerified: boolean; idToken: string },
+    db: FirestoreClient,
+  ): Promise<{ isAdmin: boolean; source: AdminAuthoritySource; hasAdminMarker: boolean }> => {
+    if (!caller.emailVerified) {
+      return { isAdmin: false, source: 'none', hasAdminMarker: false };
+    }
+    const adminMarker = await db.getDoc(`admins/${caller.uid}`, caller.idToken).catch(() => null);
+    const hasAdminMarker = isValidAdminMarkerDoc(adminMarker, caller.uid);
+    if (hasAdminMarker) {
+      return { isAdmin: true, source: 'admin_marker', hasAdminMarker: true };
+    }
+    if (caller.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+      return { isAdmin: true, source: 'bootstrap_email', hasAdminMarker: false };
+    }
+    return { isAdmin: false, source: 'none', hasAdminMarker: false };
+  };
+
   // Auth & profile endpoints
   router.get('/auth/me', authRateLimiter, requireAuth, async (req, res, next) => {
     try {
       const caller = req.firebaseAuth!;
       const db = getFirestore();
-      const userDoc = await db.getDoc(`users/${caller.uid}`, caller.idToken);
+      const [userDoc, adminAccess] = await Promise.all([
+        db.getDoc(`users/${caller.uid}`, caller.idToken),
+        evaluateAdminAccess(caller, db),
+      ]);
 
       res.status(200).json({
         uid: caller.uid,
         email: caller.email,
         emailVerified: caller.emailVerified,
         profile: userDoc,
+        isAdmin: adminAccess.isAdmin,
+        adminAuthority: adminAccess.source,
+        hasAdminMarker: adminAccess.hasAdminMarker,
       });
     } catch (err) {
       next(err);
@@ -810,17 +948,9 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
     try {
       const caller = req.firebaseAuth!;
       const db = getFirestore();
-      const [userDoc, adminMarker] = await Promise.all([
-        db.getDoc(`users/${caller.uid}`, caller.idToken),
-        db.getDoc(`admins/${caller.uid}`, caller.idToken),
-      ]);
+      const adminAccess = await evaluateAdminAccess(caller, db);
 
-      const isRoleAdmin =
-        userDoc?.role === 'admin' ||
-        Boolean(adminMarker) ||
-        caller.email === 'abdullahimoyo66@gmail.com';
-
-      if (!isRoleAdmin) {
+      if (!adminAccess.isAdmin) {
         throw new ApiHttpError(
           403,
           'FORBIDDEN_ADMIN_ONLY',
@@ -832,6 +962,8 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         status: 'ok',
         adminUid: caller.uid,
         adminEmail: caller.email,
+        adminAuthority: adminAccess.source,
+        hasAdminMarker: adminAccess.hasAdminMarker,
       });
     } catch (err) {
       next(err);
@@ -849,6 +981,79 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
     });
   });
 
+  const buildIntroPromoRedemptionKey = (email: string, uid: string) => {
+    const normalized = normalizeEmailForPromo(email);
+    const seed = normalized && normalized.includes('@') ? normalized : `uid:${uid}`;
+    const emailHash = crypto.createHash('sha256').update(seed).digest('hex');
+    return {
+      emailHash,
+      redemptionKey: `fm15_${emailHash.slice(0, 40)}`,
+    };
+  };
+
+  const evaluateIntroPromoEligibilityForCaller = async (
+    db: FirestoreClient,
+    caller: { uid: string; email: string; idToken: string },
+    options?: { ignorePaymentRef?: string },
+  ) => {
+    const { emailHash, redemptionKey } = buildIntroPromoRedemptionKey(caller.email, caller.uid);
+    const [existingSub, redemptionByEmail, redemptionsByUid, paymentRows] = await Promise.all([
+      db.getDoc(`subscriptions/${caller.uid}`, caller.idToken) as Promise<SubscriptionRecord | null>,
+      db.getDoc(`promoRedemptions/${redemptionKey}`, caller.idToken).catch(() => null),
+      db
+        .runQuery(
+          {
+            collectionId: 'promoRedemptions',
+            filters: [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+            limit: 5,
+          },
+          caller.idToken,
+        )
+        .catch(() => []),
+      db.runQuery(
+        {
+          collectionId: 'subscriptionPayments',
+          filters: [{ field: 'uid', op: 'EQUAL', value: caller.uid }],
+          limit: 50,
+        },
+        caller.idToken,
+      ),
+    ]);
+
+    const alreadyRedeemed = Boolean(
+      existingSub?.introPromoRedeemed === true ||
+        redemptionByEmail !== null ||
+        redemptionsByUid.length > 0,
+    );
+    const hasPriorSettledPayment = paymentRows.some((row) => {
+      if (options?.ignorePaymentRef && row.id === options.ignorePaymentRef) {
+        return false;
+      }
+      const status = String(row.data.status ?? '');
+      return status === 'successful' || status === 'refunded';
+    });
+
+    const eligible = !alreadyRedeemed && !hasPriorSettledPayment;
+    const reason = alreadyRedeemed
+      ? 'Introductory 15% first-month discount has already been redeemed for this account/email.'
+      : hasPriorSettledPayment
+        ? 'Introductory 15% first-month discount applies only to new subscribers on their first monthly payment.'
+        : 'Eligible! 15% off your first monthly subscription payment is applied automatically. Renewals bill at normal rates.';
+
+    return {
+      emailHash,
+      redemptionKey,
+      existingSub,
+      alreadyRedeemed,
+      hasPriorSettledPayment,
+      summary: buildIntroPromoSummary({
+        eligible,
+        alreadyRedeemed,
+        reason,
+      }),
+    };
+  };
+
   router.get(
     '/subscriptions/me',
     authRateLimiter,
@@ -858,14 +1063,15 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
       try {
         const caller = req.firebaseAuth!;
         const db = getFirestore();
-        const rawSub = await db.getDoc(`subscriptions/${caller.uid}`, caller.idToken);
-        const subscription = rawSub as SubscriptionRecord | null;
+        const promoCtx = await evaluateIntroPromoEligibilityForCaller(db, caller);
+        const subscription = promoCtx.existingSub;
         const entitlements = evaluateSubscriptionEntitlements(subscription);
 
         res.status(200).json({
           sandboxMode: isSandboxPaymentMode(),
           subscription,
           entitlements,
+          introPromo: promoCtx.summary,
         });
       } catch (err) {
         next(err);
@@ -928,10 +1134,14 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const caller = req.firebaseAuth!;
         const db = getFirestore();
         const { planId, billingPeriod, channel, idempotencyKey } = parsed.data;
-        const pricing = getPlanPricingKobo(planId, billingPeriod);
+        // Strictly ignore any client-supplied discount/price; compute eligibility solely server-side
+        const promoCtx = await evaluateIntroPromoEligibilityForCaller(db, caller);
+        const pricing = getPlanPricingKobo(planId, billingPeriod, {
+          introPromoEligible: promoCtx.summary.eligible,
+        });
         const nowMs = Date.now();
 
-        // Idempotency protection: reuse existing unexpired pending or successful record matching same key
+        // Idempotency protection: reuse existing unexpired pending or successful record matching same key & amount
         if (idempotencyKey) {
           const existingDocs = await db.runQuery(
             {
@@ -952,7 +1162,8 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             return (
               d.planId === planId &&
               d.billingPeriod === billingPeriod &&
-              (unexpiredPending || status === 'successful')
+              ((unexpiredPending && Number(d.amountKobo) === pricing.amountKobo) ||
+                status === 'successful')
             );
           });
           if (match) {
@@ -967,6 +1178,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
               sandboxMode: true,
               payment: { reference: match.id, ...match.data },
               instructions,
+              introPromo: promoCtx.summary,
             });
             return;
           }
@@ -985,6 +1197,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           liveChargeExecuted: false,
           currency: 'NGN',
           amountKobo: pricing.amountKobo,
+          originalAmountKobo: pricing.originalAmountKobo,
+          discountAmountKobo: pricing.discountAmountKobo,
+          renewalAmountKobo: pricing.renewalAmountKobo,
+          introPromoApplied: pricing.introPromoApplied,
+          introPromoCode: pricing.introPromoCode,
           status: 'pending',
           idempotencyKey: idempotencyKey ?? reference,
           serverVerified: false,
@@ -993,7 +1210,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           verifiedAt: '',
         };
 
-        const existingSub = await db.getDoc(`subscriptions/${caller.uid}`, caller.idToken);
+        const existingSub = promoCtx.existingSub;
         const writes: FirestoreCommitWrite[] = [
           {
             type: 'create',
@@ -1017,6 +1234,12 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
               liveBillingActive: false,
               lastPaymentRef: reference,
               amountKobo: pricing.amountKobo,
+              originalAmountKobo: pricing.originalAmountKobo,
+              discountAmountKobo: pricing.discountAmountKobo,
+              renewalAmountKobo: pricing.renewalAmountKobo,
+              introPromoApplied: pricing.introPromoApplied,
+              introPromoCode: pricing.introPromoCode,
+              introPromoRedeemed: false,
               currency: 'NGN',
               startedAt: '',
               expiresAt: '',
@@ -1030,6 +1253,12 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             status: 'pending',
             lastPaymentRef: reference,
             amountKobo: pricing.amountKobo,
+            originalAmountKobo: pricing.originalAmountKobo,
+            discountAmountKobo: pricing.discountAmountKobo,
+            renewalAmountKobo: pricing.renewalAmountKobo,
+            introPromoApplied: pricing.introPromoApplied,
+            introPromoCode: pricing.introPromoCode,
+            introPromoRedeemed: Boolean(existingSub.introPromoRedeemed),
           };
           writes.push({
             type: 'update',
@@ -1041,6 +1270,9 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         }
 
         const logId = `log_${nowMs}_${caller.uid.slice(0, 8)}`;
+        const promoNote = pricing.introPromoApplied
+          ? ` [Intro Promo ${pricing.introPromoCode}: ${pricing.discountAmountKobo} kobo off ${pricing.originalAmountKobo} kobo]`
+          : '';
         writes.push({
           type: 'create',
           docPath: `auditLogs/${logId}`,
@@ -1051,7 +1283,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             resourceType: 'subscriptionPayment',
             resourceId: reference,
             environment: 'sandbox',
-            summary: `Initiated sandbox ${planId} (${billingPeriod}) payment for ${pricing.amountKobo} kobo.`,
+            summary: `Initiated sandbox ${planId} (${billingPeriod}) payment for ${pricing.amountKobo} kobo.${promoNote}`,
           },
           serverTimestamps: ['createdAt', 'updatedAt'],
         });
@@ -1070,6 +1302,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           sandboxMode: true,
           payment: savedPayment ?? paymentDoc,
           instructions,
+          introPromo: promoCtx.summary,
         });
       } catch (err) {
         next(err);
@@ -1116,7 +1349,18 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             ? payment.billingPeriod
             : 'monthly'
         ) as 'monthly' | 'quarterly' | 'yearly';
-        const expectedPricing = getPlanPricingKobo(planId, billingPeriod);
+        const isPromoPayment = payment.introPromoApplied === true;
+        if (isPromoPayment && billingPeriod !== 'monthly') {
+          throw new ApiHttpError(
+            409,
+            'PAYMENT_AMOUNT_MISMATCH',
+            'First-month introductory discount applies only to monthly billing.',
+          );
+        }
+
+        const expectedPricing = getPlanPricingKobo(planId, billingPeriod, {
+          introPromoEligible: isPromoPayment,
+        });
         const amountKobo = Number(payment.amountKobo ?? 0);
 
         if (amountKobo !== expectedPricing.amountKobo || payment.currency !== 'NGN') {
@@ -1127,18 +1371,31 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           );
         }
 
+        if (
+          (payment.originalAmountKobo !== undefined &&
+            Number(payment.originalAmountKobo) !== expectedPricing.originalAmountKobo) ||
+          (payment.discountAmountKobo !== undefined &&
+            Number(payment.discountAmountKobo) !== expectedPricing.discountAmountKobo) ||
+          (payment.renewalAmountKobo !== undefined &&
+            Number(payment.renewalAmountKobo) !== expectedPricing.renewalAmountKobo)
+        ) {
+          throw new ApiHttpError(
+            409,
+            'PAYMENT_AMOUNT_MISMATCH',
+            'Stored promotional pricing breakdown does not match official server pricing.',
+          );
+        }
+
         // Idempotent return if already successful
         if (currentStatus === 'successful') {
-          const existingSub = (await db.getDoc(
-            `subscriptions/${caller.uid}`,
-            caller.idToken,
-          )) as SubscriptionRecord | null;
+          const promoCtx = await evaluateIntroPromoEligibilityForCaller(db, caller);
           res.status(200).json({
             idempotent: true,
             sandboxMode: true,
             payment,
-            subscription: existingSub,
-            entitlements: evaluateSubscriptionEntitlements(existingSub),
+            subscription: promoCtx.existingSub,
+            entitlements: evaluateSubscriptionEntitlements(promoCtx.existingSub),
+            introPromo: promoCtx.summary,
           });
           return;
         }
@@ -1171,6 +1428,19 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           );
         }
 
+        const promoCtx = await evaluateIntroPromoEligibilityForCaller(db, caller, {
+          ignorePaymentRef: reference,
+        });
+        const existingSub = promoCtx.existingSub;
+
+        if (targetStatus === 'successful' && isPromoPayment && !promoCtx.summary.eligible) {
+          throw new ApiHttpError(
+            409,
+            'INTRO_PROMO_ALREADY_REDEEMED',
+            promoCtx.summary.reason,
+          );
+        }
+
         const verifiedAt = new Date(nowMs).toISOString();
         const serverProof = computeServerVerificationProof({
           reference,
@@ -1196,10 +1466,31 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           },
         ];
 
-        const existingSub = await db.getDoc(`subscriptions/${caller.uid}`, caller.idToken);
         if (targetStatus === 'successful') {
           const startedAt = verifiedAt;
           const periodExpiresAt = computeSubscriptionExpiryIso(billingPeriod, startedAt);
+          const promoRedeemedNow = Boolean(existingSub?.introPromoRedeemed || isPromoPayment);
+
+          if (isPromoPayment) {
+            writes.push({
+              type: 'create',
+              docPath: `promoRedemptions/${promoCtx.redemptionKey}`,
+              data: {
+                redemptionKey: promoCtx.redemptionKey,
+                promoCode: INTRO_MONTHLY_PROMO_CODE,
+                uid: caller.uid,
+                emailHash: promoCtx.emailHash,
+                planId,
+                paymentRef: reference,
+                originalAmountKobo: expectedPricing.originalAmountKobo,
+                discountAmountKobo: expectedPricing.discountAmountKobo,
+                discountedAmountKobo: expectedPricing.amountKobo,
+                redeemedAt: verifiedAt,
+              },
+              serverTimestamps: ['createdAt', 'updatedAt'],
+            });
+          }
+
           const subData: Record<string, unknown> = {
             uid: caller.uid,
             planId,
@@ -1209,6 +1500,12 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             liveBillingActive: false,
             lastPaymentRef: reference,
             amountKobo,
+            originalAmountKobo: expectedPricing.originalAmountKobo,
+            discountAmountKobo: expectedPricing.discountAmountKobo,
+            renewalAmountKobo: expectedPricing.renewalAmountKobo,
+            introPromoApplied: isPromoPayment,
+            introPromoCode: isPromoPayment ? INTRO_MONTHLY_PROMO_CODE : '',
+            introPromoRedeemed: promoRedeemedNow,
             currency: 'NGN',
             startedAt,
             expiresAt: periodExpiresAt,
@@ -1227,6 +1524,12 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
               'status',
               'lastPaymentRef',
               'amountKobo',
+              'originalAmountKobo',
+              'discountAmountKobo',
+              'renewalAmountKobo',
+              'introPromoApplied',
+              'introPromoCode',
+              'introPromoRedeemed',
               'startedAt',
               'expiresAt',
             ];
@@ -1270,13 +1573,21 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           writes.push({
             type: 'update',
             docPath: `subscriptions/${caller.uid}`,
-            data: { status: fallbackSubStatus, lastPaymentRef: reference },
-            updateFields: ['status', 'lastPaymentRef'],
+            data: {
+              status: fallbackSubStatus,
+              lastPaymentRef: reference,
+              introPromoRedeemed: Boolean(existingSub.introPromoRedeemed),
+            },
+            updateFields: ['status', 'lastPaymentRef', 'introPromoRedeemed'],
             serverTimestamps: ['updatedAt'],
           });
         }
 
         const logId = `log_${nowMs}_${caller.uid.slice(0, 8)}`;
+        const verifyPromoNote =
+          targetStatus === 'successful' && isPromoPayment
+            ? ` (Intro Promo ${INTRO_MONTHLY_PROMO_CODE} redeemed; renewal at ${expectedPricing.renewalAmountKobo} kobo)`
+            : '';
         writes.push({
           type: 'create',
           docPath: `auditLogs/${logId}`,
@@ -1287,7 +1598,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             resourceType: 'subscriptionPayment',
             resourceId: reference,
             environment: 'sandbox',
-            summary: `Server-verified sandbox payment ${reference} -> ${targetStatus} (${amountKobo} kobo).`,
+            summary: `Server-verified sandbox payment ${reference} -> ${targetStatus} (${amountKobo} kobo).${verifyPromoNote}`,
           },
           serverTimestamps: ['createdAt', 'updatedAt'],
         });
@@ -1295,10 +1606,8 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         await db.commitWrites(writes, caller.idToken);
 
         const updatedPayment = await db.getDoc(`subscriptionPayments/${reference}`, caller.idToken);
-        const updatedSub = (await db.getDoc(
-          `subscriptions/${caller.uid}`,
-          caller.idToken,
-        )) as SubscriptionRecord | null;
+        const postPromoCtx = await evaluateIntroPromoEligibilityForCaller(db, caller);
+        const updatedSub = postPromoCtx.existingSub;
 
         res.status(200).json({
           idempotent: false,
@@ -1306,6 +1615,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           payment: updatedPayment,
           subscription: updatedSub,
           entitlements: evaluateSubscriptionEntitlements(updatedSub),
+          introPromo: postPromoCtx.summary,
         });
       } catch (err) {
         next(err);
@@ -1435,37 +1745,71 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
   // M4 — PRODUCT CATALOGUE & APPROVED SUPPLIER FOUNDATION
   // =========================================================================
 
-  const assertAdmin = async (caller: { uid: string; email: string; idToken: string }, db: FirestoreClient) => {
-    const [userDoc, adminMarker] = await Promise.all([
-      db.getDoc(`users/${caller.uid}`, caller.idToken),
-      db.getDoc(`admins/${caller.uid}`, caller.idToken),
-    ]);
-    const ok =
-      userDoc?.role === 'admin' ||
-      Boolean(adminMarker) ||
-      caller.email === 'abdullahimoyo66@gmail.com';
-    if (!ok) {
+  const assertAdmin = async (
+    caller: { uid: string; email: string; emailVerified: boolean; idToken: string },
+    db: FirestoreClient,
+  ) => {
+    const adminAccess = await evaluateAdminAccess(caller, db);
+    if (!adminAccess.isAdmin) {
       throw new ApiHttpError(
         403,
         'FORBIDDEN_ADMIN_ONLY',
         'Administrator privileges are required for this endpoint.',
       );
     }
+    return adminAccess;
   };
 
   const loadMergedCatalog = async (db: FirestoreClient, idToken: string): Promise<CatalogProduct[]> => {
-    const approvedRows = await db.runQuery(
-      {
-        collectionId: 'products',
-        filters: [{ field: 'status', op: 'EQUAL', value: 'active' }],
-        limit: 100,
-      },
-      idToken,
+    const suspendedSupplierIds = await loadSuspendedSupplierIds(db, idToken);
+    let approvedRows: Array<{ id: string; data: Record<string, unknown> }>;
+
+    try {
+      const paged = await queryAllDocsPaginated(
+        db,
+        {
+          collectionId: 'products',
+          filters: [{ field: 'status', op: 'EQUAL', value: 'active' }],
+          pageSize: 200,
+        },
+        idToken,
+      );
+      approvedRows = paged.rows;
+    } catch (err) {
+      const isDenied =
+        err instanceof ApiHttpError &&
+        (err.statusCode === 403 || err.code === 'FIRESTORE_PERMISSION_DENIED');
+      // Under hardened /products allow list rules, a broad `status == 'active'` query
+      // is denied whenever ANY suspended supplier still has an active listing mid-cascade.
+      // When 1..10 suppliers are suspended, retry with explicit `supplierId NOT_IN` so
+      // legitimate approved-supplier listings remain queryable (requires composite index
+      // `status ASC, supplierId ASC, __name__ ASC` on live Firestore).
+      if (isDenied && suspendedSupplierIds.size > 0 && suspendedSupplierIds.size <= 10) {
+        const pagedFiltered = await queryAllDocsPaginated(
+          db,
+          {
+            collectionId: 'products',
+            filters: [
+              { field: 'status', op: 'EQUAL', value: 'active' },
+              { field: 'supplierId', op: 'NOT_IN', value: Array.from(suspendedSupplierIds) },
+            ],
+            pageSize: 200,
+          },
+          idToken,
+        );
+        approvedRows = pagedFiltered.rows;
+      } else {
+        throw err;
+      }
+    }
+
+    const dynamicProducts = approvedRows
+      .filter((row) => !suspendedSupplierIds.has(String(row.data.supplierId ?? '')))
+      .map((row) => sanitizeCatalogProductForReseller(row.data, row.id));
+    const visibleDemoProducts = CANONICAL_DEMO_PRODUCTS.filter(
+      (item) => !suspendedSupplierIds.has(item.supplierId),
     );
-    const dynamicProducts = approvedRows.map((row) =>
-      sanitizeCatalogProductForReseller(row.data, row.id),
-    );
-    return [...CANONICAL_DEMO_PRODUCTS, ...dynamicProducts];
+    return [...visibleDemoProducts, ...dynamicProducts];
   };
 
   router.get(
@@ -1595,15 +1939,19 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const caller = req.firebaseAuth!;
         const db = getFirestore();
 
-        // Validate categories are all within approved 8 HUSTLE HUB categories
+        // Validate supplier business name & categories comply with catalog policy
         for (const cat of parsed.data.categoriesSupported) {
           const check = validateProductCompliance({
-            name: 'Category Validation',
+            name: parsed.data.businessName,
             description: 'Supplier category capability validation',
             category: cat,
           });
           if (!check.valid) {
-            throw new ApiHttpError(400, 'INVALID_CATEGORY', check.reason || 'Unsupported category.');
+            throw new ApiHttpError(
+              400,
+              check.reason?.includes('prohibited') ? 'POLICY_VIOLATION' : 'INVALID_CATEGORY',
+              check.reason || 'Unsupported category.',
+            );
           }
         }
 
@@ -1758,6 +2106,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           name: data.name,
           description: data.description,
           category: data.category,
+          metadata: data.metadata,
         });
         if (!compliance.valid) {
           throw new ApiHttpError(
@@ -1891,57 +2240,132 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           throw new ApiHttpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier record not found.');
         }
 
+        const reasonText =
+          parsed.data.reviewNotes ||
+          `Admin ${caller.email} marked supplier ${parsed.data.decision}.`;
+
+        // M11 Phase 1 Fix: Paginated, chunked, resumable supplier suspension with an immediate
+        // non-PII barrier (`suspendedSuppliers/{supplierId}`) committed before deactivating listings
+        // and verified against remaining active products before returning HTTP 200.
+        if (parsed.data.decision === 'suspended') {
+          const suspensionResult = await executeSupplierSuspensionCascade({
+            db,
+            supplierId,
+            actorUid: caller.uid,
+            actorEmail: caller.email,
+            idToken: caller.idToken,
+            reasonText,
+          });
+          const updated = await db.getDoc(`suppliers/${supplierId}`, caller.idToken);
+          const payload = {
+            supplier: updated,
+            barrierActive: suspensionResult.barrierActive,
+            suspensionComplete: suspensionResult.complete,
+            operationId: suspensionResult.operationId,
+            resumed: suspensionResult.resumed,
+            alreadySuspended: suspensionResult.alreadySuspended,
+            alreadyComplete: suspensionResult.alreadyComplete,
+            auditLogSkipped: suspensionResult.auditLogSkipped,
+            totalProducts: suspensionResult.totalProducts,
+            alreadyDraftCount: suspensionResult.alreadyDraftCount,
+            otherStatusCount: suspensionResult.otherStatusCount,
+            deactivatedProductCount: suspensionResult.deactivatedProductCount,
+            cumulativeDeactivatedCount: suspensionResult.cumulativeDeactivatedCount,
+            remainingActiveCount: suspensionResult.remainingActiveCount,
+            affectedProductIds: suspensionResult.affectedProductIds,
+            pagesScanned: suspensionResult.pagesScanned,
+            verificationPagesScanned: suspensionResult.verificationPagesScanned,
+            commitCount: suspensionResult.commitCount,
+            commitSizes: suspensionResult.commitSizes,
+            maxCommitSize: suspensionResult.maxCommitSize,
+            retryAttempts: suspensionResult.retryAttempts,
+            failedChunkIndex: suspensionResult.failedChunkIndex,
+          };
+
+          if (!suspensionResult.complete) {
+            res.status(503).json({
+              error: {
+                code: 'SUPPLIER_SUSPENSION_INCOMPLETE',
+                message:
+                  suspensionResult.failureReason ||
+                  'Supplier suspension barrier is active, but product deactivation did not complete. Retry to resume.',
+              },
+              ...payload,
+            });
+            return;
+          }
+
+          res.status(200).json(payload);
+          return;
+        }
+
         const nowMs = Date.now();
         const updateData = {
           approvalStatus: parsed.data.decision,
           reviewedByAdminUid: caller.uid,
-          reviewNotes: parsed.data.reviewNotes,
+          reviewNotes: reasonText,
         };
 
         const activityId = `supact_${nowMs}_adm_${supplierId.slice(0, 6)}`;
         const logId = `log_${nowMs}_adm_${supplierId.slice(0, 6)}`;
 
-        await db.commitWrites(
-          [
-            {
-              type: 'update',
-              docPath: `suppliers/${supplierId}`,
-              data: updateData,
-              updateFields: Object.keys(updateData),
-              serverTimestamps: ['updatedAt'],
+        const primaryWrites: Parameters<FirestoreClient['commitWrites']>[0] = [
+          {
+            type: 'update',
+            docPath: `suppliers/${supplierId}`,
+            data: updateData,
+            updateFields: Object.keys(updateData),
+            serverTimestamps: ['updatedAt'],
+          },
+          {
+            type: 'create',
+            docPath: `supplierActivity/${activityId}`,
+            data: {
+              activityId,
+              supplierId,
+              actorUid: caller.uid,
+              action: `admin_supplier_${parsed.data.decision}`,
+              summary: `Admin ${caller.email} marked supplier ${parsed.data.decision}.`.slice(0, 500),
             },
-            {
-              type: 'create',
-              docPath: `supplierActivity/${activityId}`,
-              data: {
-                activityId,
-                supplierId,
-                actorUid: caller.uid,
-                action: `admin_supplier_${parsed.data.decision}`,
-                summary: `Admin ${caller.email} marked supplier ${parsed.data.decision}.`,
-              },
-              serverTimestamps: ['createdAt', 'updatedAt'],
+            serverTimestamps: ['createdAt', 'updatedAt'],
+          },
+          {
+            type: 'create',
+            docPath: `auditLogs/${logId}`,
+            data: {
+              logId,
+              actorUid: caller.uid,
+              action: `admin_supplier_${parsed.data.decision}`,
+              resourceType: 'supplier',
+              resourceId: supplierId,
+              environment: 'sandbox',
+              summary: `Admin reviewed supplier ${supplierId}: ${parsed.data.decision}.`.slice(0, 500),
             },
-            {
-              type: 'create',
-              docPath: `auditLogs/${logId}`,
-              data: {
-                logId,
-                actorUid: caller.uid,
-                action: `admin_supplier_${parsed.data.decision}`,
-                resourceType: 'supplier',
-                resourceId: supplierId,
-                environment: 'sandbox',
-                summary: `Admin reviewed supplier ${supplierId}: ${parsed.data.decision}.`,
-              },
-              serverTimestamps: ['createdAt', 'updatedAt'],
-            },
-          ],
-          caller.idToken,
-        );
+            serverTimestamps: ['createdAt', 'updatedAt'],
+          },
+        ];
+
+        // Clear the operational suspension barrier when a supplier is explicitly re-approved.
+        // Previously paused `draft` products remain inactive until individually re-reviewed.
+        if (parsed.data.decision === 'approved') {
+          const existingBarrier = await db.getDoc(`suspendedSuppliers/${supplierId}`, caller.idToken);
+          if (existingBarrier) {
+            primaryWrites.push({
+              type: 'delete',
+              docPath: `suspendedSuppliers/${supplierId}`,
+            });
+          }
+        }
+
+        await db.commitWrites(primaryWrites, caller.idToken);
 
         const updated = await db.getDoc(`suppliers/${supplierId}`, caller.idToken);
-        res.status(200).json({ supplier: updated });
+        res.status(200).json({
+          supplier: updated,
+          barrierActive: false,
+          deactivatedProductCount: 0,
+          affectedProductIds: [],
+        });
       } catch (err) {
         next(err);
       }
@@ -1976,8 +2400,56 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
 
         const nowMs = Date.now();
         const supplierId = String(product.supplierId ?? caller.uid);
+
+        // M11 Phase 1: Re-read owning supplier before activating any product.
+        if (parsed.data.decision === 'active') {
+          const owningSupplier = await db.getDoc(`suppliers/${supplierId}`, caller.idToken);
+          const supplierStatus = String(owningSupplier?.approvalStatus ?? 'missing');
+          if (!owningSupplier || supplierStatus !== 'approved') {
+            const blockedLogId = `log_${nowMs}_blk_${productId.slice(0, 6)}`;
+            await db.commitWrites(
+              [
+                {
+                  type: 'create',
+                  docPath: `auditLogs/${blockedLogId}`,
+                  data: {
+                    logId: blockedLogId,
+                    actorUid: caller.uid,
+                    action: 'admin_product_activation_blocked',
+                    resourceType: 'product',
+                    resourceId: productId,
+                    environment: 'sandbox',
+                    summary: `Blocked activation of product ${productId}: owning supplier ${supplierId} status is "${supplierStatus}".`.slice(0, 500),
+                  },
+                  serverTimestamps: ['createdAt', 'updatedAt'],
+                },
+              ],
+              caller.idToken,
+            );
+            throw new ApiHttpError(
+              409,
+              'SUPPLIER_NOT_APPROVED',
+              `Cannot activate product while owning supplier status is "${supplierStatus}". Approve the supplier first.`,
+            );
+          }
+
+          const compliance = validateProductCompliance({
+            name: String(product.name ?? ''),
+            description: String(product.description ?? ''),
+            category: String(product.category ?? ''),
+          });
+          if (!compliance.valid) {
+            throw new ApiHttpError(
+              400,
+              'POLICY_VIOLATION',
+              compliance.reason || 'Product rejected by catalog compliance policy.',
+            );
+          }
+        }
+
         const activityId = `supact_${nowMs}_prd_${productId.slice(0, 6)}`;
         const logId = `log_${nowMs}_prd_${productId.slice(0, 6)}`;
+        const noteSuffix = parsed.data.reviewNotes ? ` Note: ${parsed.data.reviewNotes}` : '';
 
         await db.commitWrites(
           [
@@ -1996,7 +2468,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
                 supplierId,
                 actorUid: caller.uid,
                 action: `admin_product_${parsed.data.decision}`,
-                summary: `Admin marked product "${String(product.name ?? productId)}" as ${parsed.data.decision}.`,
+                summary: `Admin marked product "${String(product.name ?? productId)}" as ${parsed.data.decision}.${noteSuffix}`.slice(0, 500),
               },
               serverTimestamps: ['createdAt', 'updatedAt'],
             },
@@ -2010,7 +2482,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
                 resourceType: 'product',
                 resourceId: productId,
                 environment: 'sandbox',
-                summary: `Admin set product ${productId} status -> ${parsed.data.decision}.`,
+                summary: `Admin set product ${productId} status -> ${parsed.data.decision}.${noteSuffix}`.slice(0, 500),
               },
               serverTimestamps: ['createdAt', 'updatedAt'],
             },
@@ -2031,15 +2503,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
   // =========================================================================
 
   const checkCallerIsAdmin = async (
-    caller: { uid: string; email: string; idToken: string },
+    caller: { uid: string; email: string; emailVerified: boolean; idToken: string },
     db: FirestoreClient,
   ): Promise<boolean> => {
-    if (caller.email === 'abdullahimoyo66@gmail.com') return true;
-    const [userDoc, adminMarker] = await Promise.all([
-      db.getDoc(`users/${caller.uid}`, caller.idToken).catch(() => null),
-      db.getDoc(`admins/${caller.uid}`, caller.idToken).catch(() => null),
-    ]);
-    return userDoc?.role === 'admin' || Boolean(adminMarker);
+    const adminAccess = await evaluateAdminAccess(caller, db);
+    return adminAccess.isAdmin;
   };
 
   router.post(
@@ -2061,192 +2529,413 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const caller = req.firebaseAuth!;
         const db = getFirestore();
         const targetStoreId = parsed.data.storeId || caller.uid;
+        const cleanIdempotencyKey = parsed.data.idempotencyKey?.trim() || '';
 
-        const [catalog, storeDoc, rawSub, buyerUserDoc] = await Promise.all([
-          loadMergedCatalog(db, caller.idToken),
-          db.getDoc(`stores/${targetStoreId}`, caller.idToken),
-          db.getDoc(`subscriptions/${targetStoreId}`, caller.idToken),
-          db.getDoc(`users/${caller.uid}`, caller.idToken),
-        ]);
+        const result = await runWithKeyLock(
+          checkoutIdempotencyLocks,
+          cleanIdempotencyKey ? `${caller.uid}:${cleanIdempotencyKey}` : `${caller.uid}:anon_${Date.now()}`,
+          async () => {
+            if (cleanIdempotencyKey) {
+              const existingOrders = await db.runQuery(
+                {
+                  collectionId: 'orders',
+                  filters: [
+                    { field: 'customerUid', op: 'EQUAL', value: caller.uid },
+                    { field: 'idempotencyKey', op: 'EQUAL', value: cleanIdempotencyKey },
+                  ],
+                  limit: 2,
+                },
+                caller.idToken,
+              );
+              const matched = existingOrders[0];
+              if (matched) {
+                const sameProduct = matched.data.productId === parsed.data.productId;
+                const sameStore = matched.data.storeId === targetStoreId;
+                const sameQty = Number(matched.data.quantity) === parsed.data.quantity;
+                const existingSel = matched.data.virtualNumberSelection as
+                  | Partial<VirtualNumberOrderSelection>
+                  | undefined;
+                const sameVn = parsed.data.virtualNumberSelection
+                  ? Boolean(existingSel) &&
+                    existingSel?.isoCode === parsed.data.virtualNumberSelection.isoCode.toUpperCase() &&
+                    existingSel?.serviceCode === parsed.data.virtualNumberSelection.serviceCode
+                  : !existingSel;
+                if (!sameProduct || !sameStore || !sameQty || !sameVn) {
+                  throw new ApiHttpError(
+                    409,
+                    'IDEMPOTENCY_KEY_CONFLICT',
+                    'This checkout idempotencyKey was already used for a different order payload.',
+                  );
+                }
+                return {
+                  status: 200,
+                  body: {
+                    idempotent: true,
+                    order: { orderId: matched.id, ...matched.data },
+                  },
+                };
+              }
+            }
 
-        const product = catalog.find(
-          (p) => p.productId === parsed.data.productId && p.status === 'active',
-        );
-        if (!product) {
-          throw new ApiHttpError(404, 'PRODUCT_NOT_FOUND', 'Active catalog product not found.');
-        }
+            const [catalog, storeDoc, rawSub, buyerUserDoc] = await Promise.all([
+              loadMergedCatalog(db, caller.idToken),
+              db.getDoc(`stores/${targetStoreId}`, caller.idToken),
+              db.getDoc(`subscriptions/${targetStoreId}`, caller.idToken),
+              db.getDoc(`users/${caller.uid}`, caller.idToken),
+            ]);
 
-        const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
-        if (entitlements.effectiveStatus === 'expired') {
-          throw new ApiHttpError(
-            403,
-            'SUBSCRIPTION_EXPIRED',
-            'Store subscription has expired. New sales are paused until subscription renewal.',
-          );
-        }
-        if (!entitlements.canCreateNewSales || !entitlements.planId) {
-          throw new ApiHttpError(
-            403,
-            'SUBSCRIPTION_INACTIVE',
-            'Store owner must verify a Starter or Pro sandbox subscription before accepting orders.',
-          );
-        }
-        if (product.subscriptionEligibility === 'pro_only' && !entitlements.canAccessProCategories) {
-          throw new ApiHttpError(
-            403,
-            'PRO_PLAN_REQUIRED',
-            `${product.category} is restricted to Pro stores. Upgrade from Starter to sell this item.`,
-          );
-        }
-
-        const markupPercent = Number(storeDoc?.defaultMarkupPercent ?? 50);
-        const overrides = (storeDoc?.productPriceOverrides as Record<string, number> | undefined) ?? {};
-        const unitSellingPriceKobo = computeResellerPriceKobo({
-          supplierCostKobo: product.supplierCostKobo,
-          markupPercent,
-          planId: entitlements.planId,
-          overrideNaira: overrides[product.productId],
-        });
-
-        let snapshot: OrderFinancialSnapshotKobo;
-        try {
-          snapshot = computeOrderFinancialSnapshotKobo({
-            unitSellingPriceKobo,
-            unitCostKobo: product.supplierCostKobo,
-            quantity: parsed.data.quantity,
-            platformFeeRateBps: product.platformFeeRateBps,
-          });
-        } catch (err) {
-          if (err instanceof InsufficientSellingMarginError) {
-            throw new ApiHttpError(422, 'INSUFFICIENT_SELLING_MARGIN', err.message);
-          }
-          throw err;
-        }
-
-        const nowMs = Date.now();
-        const orderId = generateOrderId(caller.uid, nowMs);
-        const storeName = String(storeDoc?.storeName || '').trim() || 'HUSTLE HUB Sandbox Store';
-        const storeSlug = String(storeDoc?.storeSlug || '').trim() || 'sandbox-store';
-        const customerName =
-          parsed.data.customerName ||
-          String(buyerUserDoc?.fullName || caller.name || caller.email.split('@')[0] || 'Buyer');
-
-        // M8 Tracking link & referral code attribution
-        let attributedLinkId = '';
-        let attributedToken = '';
-        if (parsed.data.trackingToken && parsed.data.trackingToken.trim()) {
-          const cleanToken = parsed.data.trackingToken.trim();
-          const linkRows = await db.runQuery(
-            {
-              collectionId: 'trackingLinks',
-              filters: [
-                { field: 'token', op: 'EQUAL', value: cleanToken },
-                { field: 'active', op: 'EQUAL', value: true },
-                { field: 'storePublishedStatus', op: 'EQUAL', value: 'active' },
-              ],
-              limit: 5,
-            },
-            caller.idToken,
-          );
-          const matchedLink = linkRows.find(
-            (r) => r.data.resellerId === targetStoreId && Boolean(r.data.active),
-          );
-          if (matchedLink) {
-            attributedLinkId = matchedLink.id;
-            attributedToken = cleanToken;
-          }
-        }
-
-        let referralCode = '';
-        let referrerUid = '';
-        let referrerEmail = '';
-        if (parsed.data.referralCode && parsed.data.referralCode.trim()) {
-          const normalizedCode = parsed.data.referralCode.trim().toUpperCase();
-          const codeDoc = await db
-            .getDoc(`referralCodes/${normalizedCode}`, caller.idToken)
-            .catch(() => null);
-          if (!codeDoc || codeDoc.resellerId !== targetStoreId || !codeDoc.active) {
-            throw new ApiHttpError(
-              400,
-              'INVALID_REFERRAL_CODE',
-              'Referral code is invalid or inactive for this store.',
+            const product = catalog.find(
+              (p) => p.productId === parsed.data.productId && p.status === 'active',
             );
-          }
-          if (
-            String(codeDoc.referrerUid) === caller.uid ||
-            (typeof codeDoc.referrerEmail === 'string' &&
-              codeDoc.referrerEmail.trim().toLowerCase() === caller.email.trim().toLowerCase())
-          ) {
-            throw new ApiHttpError(
-              400,
-              'SELF_REFERRAL_BLOCKED',
-              'Self-referrals are not eligible for referral rewards.',
-            );
-          }
-          referralCode = normalizedCode;
-          referrerUid = String(codeDoc.referrerUid);
-          referrerEmail = String(codeDoc.referrerEmail || '');
-        }
+            if (!product) {
+              const rawProduct = await db
+                .getDoc(`products/${parsed.data.productId}`, caller.idToken)
+                .catch(() => null);
+              if (rawProduct && String(rawProduct.status ?? '') === 'active') {
+                const suspendedIds = await loadSuspendedSupplierIds(db, caller.idToken);
+                if (suspendedIds.has(String(rawProduct.supplierId ?? ''))) {
+                  throw new ApiHttpError(
+                    409,
+                    'SUPPLIER_SUSPENDED',
+                    'This product cannot be purchased because its supplier is currently suspended.',
+                  );
+                }
+              }
+              throw new ApiHttpError(404, 'PRODUCT_NOT_FOUND', 'Active catalog product not found.');
+            }
 
-        const orderDoc: Record<string, unknown> = {
-          orderId,
-          storeId: targetStoreId,
-          storeSlug,
-          storeName,
-          resellerId: targetStoreId,
-          customerUid: caller.uid,
-          customerName,
-          customerEmail: caller.email,
-          productId: product.productId,
-          productName: product.name,
-          category: product.category,
-          subscriptionEligibility: product.subscriptionEligibility,
-          ...snapshot,
-          orderStatus: 'pending_payment',
-          paymentStatus: 'pending',
-          fulfilmentStatus: 'unfulfilled',
-          previousOrderStatus: '',
-          paymentReference: '',
-          fulfilmentReference: '',
-          fulfilmentNote: 'Awaiting sandbox payment verification.',
-          trackingLinkId: attributedLinkId,
-          trackingToken: attributedToken,
-          referralCode,
-          referrerUid,
-          referrerEmail,
-          environment: 'sandbox',
-          isDemoOrder: product.isDemoData,
-        };
+            const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
+            if (entitlements.effectiveStatus === 'expired') {
+              throw new ApiHttpError(
+                403,
+                'SUBSCRIPTION_EXPIRED',
+                'Store subscription has expired. New sales are paused until subscription renewal.',
+              );
+            }
+            if (!entitlements.canCreateNewSales || !entitlements.planId) {
+              throw new ApiHttpError(
+                403,
+                'SUBSCRIPTION_INACTIVE',
+                'Store owner must verify a Starter or Pro sandbox subscription before accepting orders.',
+              );
+            }
+            if (product.subscriptionEligibility === 'pro_only' && !entitlements.canAccessProCategories) {
+              throw new ApiHttpError(
+                403,
+                'PRO_PLAN_REQUIRED',
+                `${product.category} is restricted to Pro stores. Upgrade from Starter to sell this item.`,
+              );
+            }
 
-        const logId = `log_${nowMs}_${orderId.slice(-8)}`;
-        await db.commitWrites(
-          [
-            {
-              type: 'create',
-              docPath: `orders/${orderId}`,
-              data: orderDoc,
-              serverTimestamps: ['createdAt', 'updatedAt'],
-            },
-            {
-              type: 'create',
-              docPath: `auditLogs/${logId}`,
-              data: {
-                logId,
-                actorUid: caller.uid,
-                action: 'order_created_pending_payment',
-                resourceType: 'order',
-                resourceId: orderId,
-                environment: 'sandbox',
-                summary: `Created sandbox order ${orderId} (${snapshot.quantity}x ${product.name}, ${snapshot.totalAmountKobo} kobo).`,
-              },
-              serverTimestamps: ['createdAt', 'updatedAt'],
-            },
-          ],
-          caller.idToken,
+            const markupPercent = Number(storeDoc?.defaultMarkupPercent ?? 50);
+            const overrides =
+              (storeDoc?.productPriceOverrides as Record<string, number> | undefined) ?? {};
+
+            const nowMs = Date.now();
+            const orderId = generateOrderId(caller.uid, nowMs);
+
+            let effectiveUnitCostKobo = product.supplierCostKobo;
+            let overrideNaira = overrides[product.productId];
+            let vnSelectionRecord: VirtualNumberOrderSelection | undefined;
+
+            if (parsed.data.virtualNumberSelection) {
+              if (product.category !== 'Virtual numbers') {
+                throw new ApiHttpError(
+                  400,
+                  'INVALID_VIRTUAL_NUMBER_SELECTION',
+                  'Country and service selection can only be attached to Virtual numbers products.',
+                );
+              }
+              const vnInput = parsed.data.virtualNumberSelection;
+              let avail;
+              try {
+                avail = await virtualNumbersAdapter.checkAvailability({
+                  isoCode: vnInput.isoCode,
+                  serviceCode: vnInput.serviceCode,
+                  numberType: vnInput.numberType,
+                });
+              } catch (err) {
+                if (err instanceof VirtualNumberSupplierError) {
+                  throw new ApiHttpError(err.statusCode, err.code, err.message);
+                }
+                throw err;
+              }
+              if (!avail.available || !avail.supplierCostKobo) {
+                const status = avail.availabilityStatus === 'unsupported' ? 422 : 409;
+                const code =
+                  avail.availabilityStatus === 'supplier_integration_pending'
+                    ? 'SUPPLIER_INTEGRATION_PENDING'
+                    : avail.availabilityStatus === 'temporarily_unavailable'
+                      ? 'SUPPLIER_UNAVAILABLE'
+                      : 'COUNTRY_SERVICE_UNSUPPORTED';
+                throw new ApiHttpError(status, code, avail.statusReason);
+              }
+
+              effectiveUnitCostKobo = avail.supplierCostKobo;
+              const corridorOverride = overrides[`vn:${avail.isoCode}:${avail.serviceCode}`];
+              if (typeof corridorOverride === 'number' && corridorOverride > 0) {
+                overrideNaira = corridorOverride;
+              }
+            }
+
+            const unitSellingPriceKobo = computeResellerPriceKobo({
+              supplierCostKobo: effectiveUnitCostKobo,
+              markupPercent,
+              planId: entitlements.planId,
+              overrideNaira,
+            });
+
+            let snapshot: OrderFinancialSnapshotKobo;
+            try {
+              snapshot = computeOrderFinancialSnapshotKobo({
+                unitSellingPriceKobo,
+                unitCostKobo: effectiveUnitCostKobo,
+                quantity: parsed.data.quantity,
+                platformFeeRateBps: product.platformFeeRateBps,
+              });
+            } catch (err) {
+              if (err instanceof InsufficientSellingMarginError) {
+                throw new ApiHttpError(422, 'INSUFFICIENT_SELLING_MARGIN', err.message);
+              }
+              throw err;
+            }
+
+            if (parsed.data.virtualNumberSelection) {
+              const vnInput = parsed.data.virtualNumberSelection;
+              const normalizedIso = vnInput.isoCode.trim().toUpperCase();
+              const pendingUserOrders = await db.runQuery(
+                {
+                  collectionId: 'orders',
+                  filters: [
+                    { field: 'customerUid', op: 'EQUAL', value: caller.uid },
+                    { field: 'orderStatus', op: 'EQUAL', value: 'pending_payment' },
+                  ],
+                  limit: 25,
+                },
+                caller.idToken,
+              );
+              for (const pending of pendingUserOrders) {
+                const pendingSel = pending.data.virtualNumberSelection as
+                  | Partial<VirtualNumberOrderSelection>
+                  | undefined;
+                if (
+                  pending.data.storeId === targetStoreId &&
+                  pendingSel?.isoCode === normalizedIso &&
+                  pendingSel?.serviceCode === vnInput.serviceCode &&
+                  pendingSel?.reservationId
+                ) {
+                  const resRecord = await virtualNumbersAdapter
+                    .handleReservationExpiry({ reservationId: String(pendingSel.reservationId) })
+                    .catch(() => null);
+                  if (resRecord && resRecord.status === 'reserved') {
+                    throw new ApiHttpError(
+                      409,
+                      'DUPLICATE_VIRTUAL_NUMBER_ALLOCATION',
+                      `You already have an active pending reservation for ${normalizedIso} (${vnInput.serviceCode}) on order ${pending.id}. Complete payment or cancel that reservation first.`,
+                    );
+                  }
+                }
+              }
+
+              const reserveKey = cleanIdempotencyKey || `ord:${orderId}`;
+              try {
+                const outcome = await virtualNumbersAdapter.reserveForOrder({
+                  orderId,
+                  resellerId: targetStoreId,
+                  customerUid: caller.uid,
+                  isoCode: vnInput.isoCode,
+                  serviceCode: vnInput.serviceCode,
+                  numberType: vnInput.numberType,
+                  quantity: parsed.data.quantity,
+                  idempotencyKey: reserveKey,
+                });
+                vnSelectionRecord = {
+                  isoCode: outcome.reservation.isoCode,
+                  countryName: outcome.reservation.countryName,
+                  dialCode: outcome.reservation.dialCode,
+                  serviceCode: outcome.reservation.serviceCode,
+                  serviceLabel: outcome.reservation.serviceLabel,
+                  numberType: outcome.reservation.numberType,
+                  availabilityMode: outcome.reservation.isDemoData ? 'demo_sandbox' : 'live_supplier',
+                  reservationId: outcome.reservation.reservationId,
+                  demoPreviewIdentifier: outcome.reservation.demoPreviewIdentifier,
+                };
+              } catch (err) {
+                if (err instanceof VirtualNumberSupplierError) {
+                  throw new ApiHttpError(err.statusCode, err.code, err.message);
+                }
+                throw err;
+              }
+            }
+
+            const storeName = String(storeDoc?.storeName || '').trim() || 'HUSTLE HUB Sandbox Store';
+            const storeSlug = String(storeDoc?.storeSlug || '').trim() || 'sandbox-store';
+            const customerName =
+              parsed.data.customerName ||
+              String(buyerUserDoc?.fullName || caller.name || caller.email.split('@')[0] || 'Buyer');
+
+            // M8 Tracking link & referral code attribution
+            let attributedLinkId = '';
+            let attributedToken = '';
+            if (parsed.data.trackingToken && parsed.data.trackingToken.trim()) {
+              const cleanToken = parsed.data.trackingToken.trim();
+              const linkRows = await db.runQuery(
+                {
+                  collectionId: 'trackingLinks',
+                  filters: [
+                    { field: 'token', op: 'EQUAL', value: cleanToken },
+                    { field: 'active', op: 'EQUAL', value: true },
+                    { field: 'storePublishedStatus', op: 'EQUAL', value: 'active' },
+                  ],
+                  limit: 5,
+                },
+                caller.idToken,
+              );
+              const matchedLink = linkRows.find(
+                (r) => r.data.resellerId === targetStoreId && Boolean(r.data.active),
+              );
+              if (matchedLink) {
+                attributedLinkId = matchedLink.id;
+                attributedToken = cleanToken;
+              }
+            }
+
+            let referralCode = '';
+            let referrerUid = '';
+            let referrerEmail = '';
+            if (parsed.data.referralCode && parsed.data.referralCode.trim()) {
+              const normalizedCode = parsed.data.referralCode.trim().toUpperCase();
+              const codeDoc = await db
+                .getDoc(`referralCodes/${normalizedCode}`, caller.idToken)
+                .catch(() => null);
+              if (!codeDoc || codeDoc.resellerId !== targetStoreId || !codeDoc.active) {
+                if (vnSelectionRecord) {
+                  await virtualNumbersAdapter
+                    .cancelBeforeLiveActivation({
+                      orderId,
+                      reservationId: vnSelectionRecord.reservationId,
+                      reason: 'Checkout validation rejected invalid referral code.',
+                    })
+                    .catch(() => undefined);
+                }
+                throw new ApiHttpError(
+                  400,
+                  'INVALID_REFERRAL_CODE',
+                  'Referral code is invalid or inactive for this store.',
+                );
+              }
+              if (
+                String(codeDoc.referrerUid) === caller.uid ||
+                (typeof codeDoc.referrerEmail === 'string' &&
+                  codeDoc.referrerEmail.trim().toLowerCase() === caller.email.trim().toLowerCase())
+              ) {
+                if (vnSelectionRecord) {
+                  await virtualNumbersAdapter
+                    .cancelBeforeLiveActivation({
+                      orderId,
+                      reservationId: vnSelectionRecord.reservationId,
+                      reason: 'Checkout validation blocked self-referral.',
+                    })
+                    .catch(() => undefined);
+                }
+                throw new ApiHttpError(
+                  400,
+                  'SELF_REFERRAL_BLOCKED',
+                  'Self-referrals are not eligible for referral rewards.',
+                );
+              }
+              referralCode = normalizedCode;
+              referrerUid = String(codeDoc.referrerUid);
+              referrerEmail = String(codeDoc.referrerEmail || '');
+            }
+
+            const orderDoc: Record<string, unknown> = {
+              orderId,
+              storeId: targetStoreId,
+              storeSlug,
+              storeName,
+              resellerId: targetStoreId,
+              customerUid: caller.uid,
+              customerName,
+              customerEmail: caller.email,
+              productId: product.productId,
+              productName: vnSelectionRecord
+                ? `${product.name} — ${vnSelectionRecord.countryName} (${vnSelectionRecord.serviceLabel})`
+                : product.name,
+              category: product.category,
+              subscriptionEligibility: product.subscriptionEligibility,
+              ...snapshot,
+              orderStatus: 'pending_payment',
+              paymentStatus: 'pending',
+              fulfilmentStatus: 'unfulfilled',
+              previousOrderStatus: '',
+              paymentReference: '',
+              fulfilmentReference: '',
+              fulfilmentNote: vnSelectionRecord
+                ? `Awaiting sandbox payment verification (${vnSelectionRecord.countryName} ${vnSelectionRecord.dialCode} · ${vnSelectionRecord.serviceLabel} · Demo sandbox reservation).`
+                : 'Awaiting sandbox payment verification.',
+              trackingLinkId: attributedLinkId,
+              trackingToken: attributedToken,
+              referralCode,
+              referrerUid,
+              referrerEmail,
+              ...(vnSelectionRecord ? { virtualNumberSelection: vnSelectionRecord } : {}),
+              ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+              environment: 'sandbox',
+              isDemoOrder: vnSelectionRecord
+                ? vnSelectionRecord.availabilityMode === 'demo_sandbox'
+                : product.isDemoData,
+            };
+
+            const logId = `log_${nowMs}_${orderId.slice(-8)}`;
+            try {
+              await db.commitWrites(
+                [
+                  {
+                    type: 'create',
+                    docPath: `orders/${orderId}`,
+                    data: orderDoc,
+                    serverTimestamps: ['createdAt', 'updatedAt'],
+                  },
+                  {
+                    type: 'create',
+                    docPath: `auditLogs/${logId}`,
+                    data: {
+                      logId,
+                      actorUid: caller.uid,
+                      action: 'order_created_pending_payment',
+                      resourceType: 'order',
+                      resourceId: orderId,
+                      environment: 'sandbox',
+                      summary: `Created sandbox order ${orderId} (${snapshot.quantity}x ${String(orderDoc.productName)}, ${snapshot.totalAmountKobo} kobo).`,
+                    },
+                    serverTimestamps: ['createdAt', 'updatedAt'],
+                  },
+                ],
+                caller.idToken,
+              );
+            } catch (err) {
+              if (vnSelectionRecord) {
+                await virtualNumbersAdapter
+                  .recoverFailedAllocation({
+                    orderId,
+                    reservationId: vnSelectionRecord.reservationId,
+                    reason: 'Firestore commit failed during sandbox order creation.',
+                  })
+                  .catch(() => undefined);
+              }
+              throw err;
+            }
+
+            const saved = await db.getDoc(`orders/${orderId}`, caller.idToken);
+            return {
+              status: 201,
+              body: { idempotent: false, order: saved ?? orderDoc },
+            };
+          },
         );
 
-        const saved = await db.getDoc(`orders/${orderId}`, caller.idToken);
-        res.status(201).json({ order: saved ?? orderDoc });
+        res.status(result.status).json(result.body);
       } catch (err) {
         next(err);
       }
@@ -2426,11 +3115,33 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
 
         const nowMs = Date.now();
         const paymentReference = `HH-ORDPAY-${nowMs.toString(36).toUpperCase()}`;
+        const vnSelection = order.virtualNumberSelection as
+          | Partial<VirtualNumberOrderSelection>
+          | undefined;
+        let reservationState: unknown = null;
+        if (vnSelection?.reservationId) {
+          try {
+            reservationState = await virtualNumbersAdapter.handlePaymentStateTransition({
+              orderId,
+              reservationId: String(vnSelection.reservationId),
+              paymentState: targetStatus === 'paid' ? 'paid' : 'failed',
+              paymentReference,
+            });
+          } catch (err) {
+            if (err instanceof VirtualNumberSupplierError) {
+              throw new ApiHttpError(err.statusCode, err.code, err.message);
+            }
+            throw err;
+          }
+        }
+
         const paymentStatus: OrderPaymentStatus = targetStatus === 'paid' ? 'paid' : 'failed';
         const fulfilmentStatus: FulfilmentStatus = targetStatus === 'paid' ? 'queued' : 'failed';
         const fulfilmentNote =
           targetStatus === 'paid'
-            ? 'Sandbox payment verified. Order queued for reseller fulfilment.'
+            ? vnSelection?.reservationId
+              ? `Sandbox payment verified. Virtual number sandbox demo allocation recorded (${vnSelection.demoPreviewIdentifier || vnSelection.reservationId}); live carrier provisioning is not active.`
+              : 'Sandbox payment verified. Order queued for reseller fulfilment.'
             : 'Sandbox payment marked as failed.';
 
         const updateData = {
@@ -2494,7 +3205,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         await db.commitWrites(writes, caller.idToken);
 
         const updated = await db.getDoc(`orders/${orderId}`, caller.idToken);
-        res.status(200).json({ idempotent: false, order: updated });
+        res.status(200).json({
+          idempotent: false,
+          order: updated,
+          ...(reservationState ? { virtualNumberReservation: reservationState } : {}),
+        });
       } catch (err) {
         next(err);
       }
@@ -2583,6 +3298,20 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           fulfilmentReference,
           fulfilmentNote,
         };
+
+        const vnSelection = order.virtualNumberSelection as
+          | Partial<VirtualNumberOrderSelection>
+          | undefined;
+        if (targetStatus === 'failed' && vnSelection?.reservationId) {
+          await virtualNumbersAdapter
+            .recoverFailedAllocation({
+              orderId,
+              reservationId: String(vnSelection.reservationId),
+              reason: fulfilmentNote,
+              nowMs,
+            })
+            .catch(() => undefined);
+        }
 
         const logId = `log_${nowMs}_${orderId.slice(-8)}`;
         const writes: FirestoreCommitWrite[] = [
@@ -2722,6 +3451,123 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
 
         const updated = await db.getDoc(`orders/${orderId}`, caller.idToken);
         res.status(200).json({ order: updated });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/orders/:orderId/virtual-number/cancel',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const parsed = virtualNumberCancelSchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid cancellation reason.');
+        }
+
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        const orderId = req.params.orderId;
+        const order = await db.getDoc(`orders/${orderId}`, caller.idToken);
+        if (!order) {
+          throw new ApiHttpError(404, 'ORDER_NOT_FOUND', 'Order record not found.');
+        }
+
+        const isAdminCaller = await checkCallerIsAdmin(caller, db);
+        if (
+          order.customerUid !== caller.uid &&
+          order.resellerId !== caller.uid &&
+          !isAdminCaller
+        ) {
+          throw new ApiHttpError(403, 'FORBIDDEN_ORDER_ACCESS', 'Not authorized for this order.');
+        }
+
+        const vnSelection = order.virtualNumberSelection as
+          | Partial<VirtualNumberOrderSelection>
+          | undefined;
+        if (!vnSelection?.reservationId) {
+          throw new ApiHttpError(
+            400,
+            'NOT_A_VIRTUAL_NUMBER_ORDER',
+            'This order has no Virtual Number reservation to cancel.',
+          );
+        }
+
+        const currentStatus = String(order.orderStatus ?? '') as OrderStatus;
+        if (currentStatus !== 'pending_payment' && currentStatus !== 'paid') {
+          throw new ApiHttpError(
+            409,
+            'CANNOT_CANCEL_AFTER_PROCESSING',
+            `Virtual number cancellation is only allowed before fulfilment processing (current status: "${currentStatus}").`,
+          );
+        }
+
+        let cancelledReservation;
+        try {
+          cancelledReservation = await virtualNumbersAdapter.cancelBeforeLiveActivation({
+            orderId,
+            reservationId: String(vnSelection.reservationId),
+            reason: parsed.data.reason,
+          });
+        } catch (err) {
+          if (err instanceof VirtualNumberSupplierError) {
+            throw new ApiHttpError(err.statusCode, err.code, err.message);
+          }
+          throw err;
+        }
+
+        const nowMs = Date.now();
+        const logId = `log_${nowMs}_${orderId.slice(-6)}_vncxl`;
+        const orderUpdate =
+          currentStatus === 'pending_payment'
+            ? {
+                orderStatus: 'failed',
+                paymentStatus: 'failed',
+                fulfilmentStatus: 'cancelled',
+                fulfilmentNote: `Virtual number reservation cancelled prior to live activation: ${parsed.data.reason}`,
+              }
+            : {
+                orderStatus: 'failed',
+                fulfilmentStatus: 'cancelled',
+                fulfilmentNote: `Virtual number reservation released before live activation: ${parsed.data.reason}`,
+              };
+
+        await db.commitWrites(
+          [
+            {
+              type: 'update',
+              docPath: `orders/${orderId}`,
+              data: orderUpdate,
+              updateFields: Object.keys(orderUpdate),
+              serverTimestamps: ['updatedAt'],
+            },
+            {
+              type: 'create',
+              docPath: `auditLogs/${logId}`,
+              data: {
+                logId,
+                actorUid: caller.uid,
+                action: 'virtual_number_reservation_cancelled',
+                resourceType: 'order',
+                resourceId: orderId,
+                environment: 'sandbox',
+                summary: `Cancelled sandbox reservation ${vnSelection.reservationId} prior to live activation.`,
+              },
+              serverTimestamps: ['createdAt', 'updatedAt'],
+            },
+          ],
+          caller.idToken,
+        );
+
+        const updatedOrder = await db.getDoc(`orders/${orderId}`, caller.idToken);
+        res.status(200).json({
+          order: updatedOrder,
+          reservation: cancelledReservation,
+        });
       } catch (err) {
         next(err);
       }
@@ -3042,7 +3888,22 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             }
           }
 
-          await db.commitWrites(writes, caller.idToken);
+            if (isApproved) {
+              const vnSelection = order.virtualNumberSelection as
+                | Partial<VirtualNumberOrderSelection>
+                | undefined;
+              if (vnSelection?.reservationId) {
+                await virtualNumbersAdapter
+                  .cancelBeforeLiveActivation({
+                    orderId,
+                    reservationId: String(vnSelection.reservationId),
+                    reason: 'Refund approved prior to live virtual number activation.',
+                  })
+                  .catch(() => undefined);
+              }
+            }
+
+            await db.commitWrites(writes, caller.idToken);
 
           const [updatedRefund, updatedOrder] = await Promise.all([
             db.getDoc(`refunds/${refundId}`, caller.idToken),
@@ -5565,7 +6426,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const caller = req.firebaseAuth!;
         assertNoForeignTenantOverride(req, caller.uid);
 
-        const parsed = analyticsQuerySchema.safeParse(req.query);
+        const parsed = smartProfitQuerySchema.safeParse(req.query);
         if (!parsed.success) {
           throw new ApiHttpError(
             400,
@@ -5593,6 +6454,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
               }
             : null,
           filters: parsed.data,
+          referrals: ctx.referrals,
+          customerOverrides: ctx.customerOverrides,
+          trendGranularity: parsed.data.granularity,
+          otherCostPerOrderKobo: parsed.data.otherCostPerOrderKobo,
+          otherCostPerUnitKobo: parsed.data.otherCostPerUnitKobo,
         });
 
         if (!report.actualProfit.reconciledFromLedger) {
@@ -5641,9 +6507,354 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
         assertActiveOrProFeature(entitlements, true, 'Smart Profit Engine Simulator');
 
-        const simulation = calculateSmartProfitOptionAKobo(parsed.data);
+        const simulation = calculateSmartProfitOptionAKobo({
+          unitCostKobo: parsed.data.unitCostKobo,
+          unitSellingPriceKobo: parsed.data.unitSellingPriceKobo,
+          monthlyUnits: parsed.data.monthlyUnits,
+          unitsPerOrder: parsed.data.unitsPerOrder,
+          platformFeeRateBps: parsed.data.platformFeeRateBps,
+          otherCostPerOrderKobo: parsed.data.otherCostPerOrderKobo,
+          otherCostPerUnitKobo: parsed.data.otherCostPerUnitKobo,
+        });
+
+        const targetScenario =
+          typeof parsed.data.targetNetMarginPercent === 'number'
+            ? computeCustomTargetMarginScenario({
+                unitCostKobo: parsed.data.unitCostKobo,
+                targetNetMarginPercent: parsed.data.targetNetMarginPercent,
+                monthlyUnits: parsed.data.monthlyUnits,
+                unitsPerOrder: parsed.data.unitsPerOrder,
+                platformFeeRateBps: parsed.data.platformFeeRateBps,
+                otherCostPerOrderKobo: parsed.data.otherCostPerOrderKobo,
+                otherCostPerUnitKobo: parsed.data.otherCostPerUnitKobo,
+              })
+            : null;
+
         res.status(200).json({
           simulation,
+          ...(targetScenario ? { targetScenario } : {}),
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // =========================================================================
+  // M10 — VIRTUAL NUMBERS EXPANSION (125+ COUNTRIES, STARTER & PRO ELIGIBLE)
+  // =========================================================================
+
+  router.get(
+    '/virtual-numbers/countries',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const parsed = virtualNumberCountriesQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(
+            400,
+            'VALIDATION_ERROR',
+            parsed.error.issues[0]?.message || 'Invalid virtual number countries filter.',
+          );
+        }
+
+        const db = getFirestore();
+        const targetStoreId = parsed.data.storeId || caller.uid;
+        const isPublicAudience =
+          parsed.data.audience === 'public' || targetStoreId !== caller.uid;
+        const includeSupplierCostForReseller = !isPublicAudience;
+
+        const [rawSub, storeDoc] = await Promise.all([
+          db.getDoc(`subscriptions/${targetStoreId}`, caller.idToken).catch(() => null),
+          db.getDoc(`stores/${targetStoreId}`, caller.idToken).catch(() => null),
+        ]);
+
+        const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
+        const effectivePlan: 'starter' | 'pro' =
+          entitlements.planId ??
+          (storeDoc?.intendedPlanId === 'pro' ? 'pro' : 'starter');
+        const markupPercent = Number(storeDoc?.defaultMarkupPercent ?? 50);
+        const priceOverrides =
+          (storeDoc?.productPriceOverrides as Record<string, number> | undefined) ?? {};
+
+        const directory = buildVirtualNumberDirectoryList({
+          planId: effectivePlan,
+          markupPercent,
+          priceOverrides,
+          includeSupplierCostForReseller,
+        });
+
+        const validRegion =
+          parsed.data.region === 'All' ||
+          VIRTUAL_NUMBER_REGIONS.includes(parsed.data.region as VirtualNumberRegion)
+            ? (parsed.data.region as VirtualNumberRegion | 'All')
+            : 'All';
+
+        const paginated = filterAndPaginateVirtualNumberCountries(directory, {
+          search: parsed.data.search,
+          region: validRegion,
+          letter: parsed.data.letter,
+          availability: parsed.data.availability as VirtualNumberAvailabilityStatus | 'all',
+          popularOnly: parsed.data.popularOnly === 'true',
+          sortBy: parsed.data.sortBy,
+          page: parsed.data.page,
+          pageSize: parsed.data.pageSize,
+        });
+
+        const items = includeSupplierCostForReseller
+          ? paginated.items
+          : paginated.items.map((item) => ({
+              ...item,
+              startingSupplierCostKobo: null,
+            }));
+
+        res.status(200).json({
+          eligibleForVirtualNumbers: true,
+          effectivePlan,
+          entitlementStatus: entitlements.effectiveStatus,
+          regions: VIRTUAL_NUMBER_REGIONS,
+          totalSupportedDirectoryCountries: directory.length,
+          ...paginated,
+          items,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/virtual-numbers/countries/:isoCode/availability',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const isoCode = String(req.params.isoCode || '').trim().toUpperCase();
+        const audience = req.query.audience === 'public' ? 'public' : 'reseller';
+        const requestedStoreId =
+          typeof req.query.storeId === 'string' && req.query.storeId.trim()
+            ? req.query.storeId.trim()
+            : caller.uid;
+
+        const includeSupplierCostForReseller =
+          audience !== 'public' && requestedStoreId === caller.uid;
+
+        const db = getFirestore();
+        const [rawSub, storeDoc] = await Promise.all([
+          db.getDoc(`subscriptions/${requestedStoreId}`, caller.idToken).catch(() => null),
+          db.getDoc(`stores/${requestedStoreId}`, caller.idToken).catch(() => null),
+        ]);
+        const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
+        const effectivePlan: 'starter' | 'pro' =
+          entitlements.planId ??
+          (storeDoc?.intendedPlanId === 'pro' ? 'pro' : 'starter');
+        const markupPercent = Number(storeDoc?.defaultMarkupPercent ?? 50);
+        const priceOverrides =
+          (storeDoc?.productPriceOverrides as Record<string, number> | undefined) ?? {};
+
+        let summary;
+        try {
+          summary = await virtualNumbersAdapter.getCountryServices({
+            isoCode,
+            planId: effectivePlan,
+            markupPercent,
+            priceOverrides,
+            includeSupplierCostForReseller,
+          });
+        } catch (err) {
+          if (err instanceof VirtualNumberSupplierError) {
+            throw new ApiHttpError(err.statusCode, err.code, err.message);
+          }
+          throw err;
+        }
+
+        res.status(200).json({
+          eligibleForVirtualNumbers: true,
+          effectivePlan,
+          entitlementStatus: entitlements.effectiveStatus,
+          environment: virtualNumbersAdapter.environment,
+          liveSupplierConnected: virtualNumbersAdapter.isLiveSupplier,
+          summary,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/virtual-numbers/check-availability',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const parsed = virtualNumberCheckSchema.safeParse(req.body);
+        if (!parsed.success) {
+          throw new ApiHttpError(
+            400,
+            'VALIDATION_ERROR',
+            parsed.error.issues[0]?.message || 'Invalid availability check payload.',
+          );
+        }
+
+        const db = getFirestore();
+        const targetStoreId = parsed.data.storeId || caller.uid;
+        const [rawSub, storeDoc] = await Promise.all([
+          db.getDoc(`subscriptions/${targetStoreId}`, caller.idToken).catch(() => null),
+          db.getDoc(`stores/${targetStoreId}`, caller.idToken).catch(() => null),
+        ]);
+        const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
+        // Virtual numbers work on BOTH Starter and Pro active plans
+        if (entitlements.effectiveStatus === 'expired') {
+          throw new ApiHttpError(
+            403,
+            'SUBSCRIPTION_EXPIRED',
+            'Your subscription has expired. Renew Starter or Pro to verify live checkout availability.',
+          );
+        }
+        if (!entitlements.canCreateNewSales || !entitlements.planId) {
+          throw new ApiHttpError(
+            403,
+            'SUBSCRIPTION_INACTIVE',
+            'Activate a Starter or Pro sandbox subscription before verifying checkout availability.',
+          );
+        }
+
+        let avail;
+        try {
+          avail = await virtualNumbersAdapter.checkAvailability({
+            isoCode: parsed.data.isoCode,
+            serviceCode: parsed.data.serviceCode,
+            numberType: parsed.data.numberType,
+          });
+        } catch (err) {
+          if (err instanceof VirtualNumberSupplierError) {
+            throw new ApiHttpError(err.statusCode, err.code, err.message);
+          }
+          throw err;
+        }
+
+        const includeSupplierCostForReseller = targetStoreId === caller.uid;
+        const markupPercent = Number(storeDoc?.defaultMarkupPercent ?? 50);
+        const overrides = (storeDoc?.productPriceOverrides as Record<string, number> | undefined) ?? {};
+        const overrideNaira = overrides[`vn:${avail.isoCode}:${avail.serviceCode}`] ?? overrides['prod-01'];
+
+        const pricing =
+          avail.available && avail.supplierCostKobo
+            ? computeVirtualNumberPricingBreakdown({
+                supplierCostKobo: avail.supplierCostKobo,
+                suggestedSellingPriceKobo: avail.suggestedSellingPriceKobo,
+                planId: entitlements.planId,
+                markupPercent,
+                overrideNaira,
+                includeSupplierCostForReseller,
+              })
+            : null;
+
+        if (pricing && !pricing.isCheckoutViable) {
+          throw new ApiHttpError(
+            422,
+            'INSUFFICIENT_SELLING_MARGIN',
+            'Store markup price does not cover corridor supply cost plus 2.5% platform and estimated Paystack fees.',
+          );
+        }
+
+        res.status(200).json({
+          verified: true,
+          eligiblePlan: entitlements.planId,
+          available: avail.available,
+          availabilityStatus: avail.availabilityStatus,
+          isoCode: avail.isoCode,
+          countryName: avail.countryName,
+          dialCode: avail.dialCode,
+          serviceCode: avail.serviceCode,
+          serviceLabel: avail.serviceLabel,
+          numberType: avail.numberType,
+          isDemoData: avail.isDemoData,
+          liveSupplierConnected: avail.liveSupplierConnected,
+          statusReason: avail.statusReason,
+          estimatedFulfilmentTime: avail.estimatedFulfilmentTime,
+          pricing,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // Public customer storefront directory & country availability (strictly redacts all supplier costs & IDs)
+  router.get('/public/virtual-numbers/countries', authRateLimiter, async (req, res, next) => {
+    try {
+      const parsed = virtualNumberCountriesQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid public country filter parameters.');
+      }
+
+      const directory = buildVirtualNumberDirectoryList({
+        planId: 'starter',
+        markupPercent: 50,
+        includeSupplierCostForReseller: false,
+      });
+
+      const validRegion =
+        parsed.data.region === 'All' ||
+        VIRTUAL_NUMBER_REGIONS.includes(parsed.data.region as VirtualNumberRegion)
+          ? (parsed.data.region as VirtualNumberRegion | 'All')
+          : 'All';
+
+      const paginated = filterAndPaginateVirtualNumberCountries(directory, {
+        search: parsed.data.search,
+        region: validRegion,
+        letter: parsed.data.letter,
+        availability: parsed.data.availability as VirtualNumberAvailabilityStatus | 'all',
+        popularOnly: parsed.data.popularOnly === 'true',
+        sortBy: parsed.data.sortBy,
+        page: parsed.data.page,
+        pageSize: parsed.data.pageSize,
+      });
+
+      res.status(200).json({
+        regions: VIRTUAL_NUMBER_REGIONS,
+        totalSupportedDirectoryCountries: directory.length,
+        ...paginated,
+        items: paginated.items.map((item) => ({
+          ...item,
+          startingSupplierCostKobo: null,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get(
+    '/public/virtual-numbers/countries/:isoCode/availability',
+    authRateLimiter,
+    async (req, res, next) => {
+      try {
+        const isoCode = String(req.params.isoCode || '').trim().toUpperCase();
+        if (!getVirtualNumberCountryByIso(isoCode)) {
+          throw new ApiHttpError(404, 'COUNTRY_NOT_FOUND', 'Country code not found.');
+        }
+
+        const summary = await virtualNumbersAdapter.getCountryServices({
+          isoCode,
+          planId: 'starter',
+          markupPercent: 50,
+          includeSupplierCostForReseller: false,
+        });
+
+        res.status(200).json({
+          environment: virtualNumbersAdapter.environment,
+          liveSupplierConnected: virtualNumbersAdapter.isLiveSupplier,
+          summary,
         });
       } catch (err) {
         next(err);

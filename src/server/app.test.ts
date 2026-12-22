@@ -53,6 +53,13 @@ function createInMemoryFirestore(): FirestoreClient {
       versions.delete(docPath);
     },
     async commitWrites(writes: FirestoreCommitWrite[]) {
+      if (writes.length > 500) {
+        throw new ApiHttpError(
+          400,
+          'FIRESTORE_BATCH_LIMIT_EXCEEDED',
+          `Firestore commit exceeds maximum of 500 writes (got ${writes.length}).`,
+        );
+      }
       // Phase 1: Validate all preconditions atomically before mutating anything
       for (const write of writes) {
         if (write.type === 'create') {
@@ -93,7 +100,7 @@ function createInMemoryFirestore(): FirestoreClient {
       }
     },
     async runQuery(query: FirestoreQueryOptions) {
-      const results: Array<{ id: string; data: Record<string, unknown> }> = [];
+      let results: Array<{ id: string; data: Record<string, unknown> }> = [];
       const prefix = `${query.collectionId}/`;
       for (const [docPath, data] of store.entries()) {
         if (!docPath.startsWith(prefix)) continue;
@@ -115,6 +122,29 @@ function createInMemoryFirestore(): FirestoreClient {
           results.push({ id: remainder, data });
         }
       }
+
+      if (query.orderByField === '__name__') {
+        const dir = query.orderDirection === 'DESCENDING' ? -1 : 1;
+        results.sort((a, b) => (a.id < b.id ? -dir : a.id > b.id ? dir : 0));
+      } else if (query.orderByField) {
+        const field = query.orderByField;
+        const dir = query.orderDirection === 'DESCENDING' ? -1 : 1;
+        results.sort((a, b) => {
+          const av = String(a.data[field] ?? '');
+          const bv = String(b.data[field] ?? '');
+          return av < bv ? -dir : av > bv ? dir : 0;
+        });
+      }
+
+      if (query.startAfter && query.startAfter.length > 0) {
+        const cursor = String(query.startAfter[0]);
+        if (query.orderByField === '__name__') {
+          const cursorId = cursor.includes('/') ? cursor.split('/').pop() || cursor : cursor;
+          const isDesc = query.orderDirection === 'DESCENDING';
+          results = results.filter((r) => (isDesc ? r.id < cursorId : r.id > cursorId));
+        }
+      }
+
       if (query.limit && query.limit > 0) {
         return results.slice(0, query.limit);
       }
@@ -519,7 +549,7 @@ test('M3 payment lifecycle, idempotency, Paystack HMAC webhook, and Starter vs P
       payment: { reference: string; amountKobo: number; status: string; liveChargeExecuted: boolean };
     };
     assert.equal(init1Json.idempotent, false);
-    assert.equal(init1Json.payment.amountKobo, 500000);
+    assert.equal(init1Json.payment.amountKobo, 425000);
     assert.equal(init1Json.payment.status, 'pending');
     assert.equal(init1Json.payment.liveChargeExecuted, false);
 
@@ -3127,6 +3157,771 @@ test('M9 Hardening: Analytics and Marketing APIs reject cross-tenant overrides, 
     assert.ok(brokenSmart.report.insights.some((i) => i.id === 'ledger-reconciliation-discrepancy'));
   });
 });
+
+import { SandboxDemoVirtualNumberAdapter } from './virtualNumbersSupplier.ts';
+
+test('M10 Part A & B API integration: Pro-only Smart Profit upgrades, Starter+Pro 138-country Virtual Numbers, supplier cost redaction, idempotency, expiry, recovery, and cancellation', async () => {
+  const firestoreClient = createInMemoryFirestore();
+  let fakeClockMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const customVnAdapter = new SandboxDemoVirtualNumberAdapter({
+    reservationTtlMs: 20_000,
+    nowFn: () => fakeClockMs,
+  });
+
+  const app = createServerApp({
+    nodeEnv: 'development',
+    verifyToken: mockVerifyToken,
+    firestoreClient,
+    virtualNumberAdapter: customVnAdapter,
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    // 1. Activate Starter for uid-reseller-1 and Pro for uid-reseller-2
+    const initStarter = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'starter', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const refStarter = ((await initStarter.json()) as { payment: { reference: string } }).payment.reference;
+    await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: refStarter, simulatedOutcome: 'success' }),
+    });
+
+    const initPro = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const refPro = ((await initPro.json()) as { payment: { reference: string } }).payment.reference;
+    await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: refPro, simulatedOutcome: 'success' }),
+    });
+
+    // 2. Part A Pro-only gating: Starter gets 403 PRO_PLAN_REQUIRED on Smart Profit & simulator
+    const starterSmart = await fetch(`${baseUrl}/api/v1/analytics/smart-profit?preset=30d&granularity=weekly`, {
+      headers: { Authorization: 'Bearer valid-reseller-verified' },
+    });
+    assert.equal(starterSmart.status, 403);
+    assert.equal(((await starterSmart.json()) as { error: { code: string } }).error.code, 'PRO_PLAN_REQUIRED');
+
+    const starterSim = await fetch(`${baseUrl}/api/v1/analytics/simulate-profit`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unitCostKobo: 500_000,
+        unitSellingPriceKobo: 850_000,
+        monthlyUnits: 10,
+        targetNetMarginPercent: 25,
+      }),
+    });
+    assert.equal(starterSim.status, 403);
+
+    // Pro succeeds with extra cost + target margin + marketPrice null + 6 panels + weekly trend
+    const proSimRes = await fetch(`${baseUrl}/api/v1/analytics/simulate-profit`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unitCostKobo: 500_000,
+        unitSellingPriceKobo: 850_000,
+        monthlyUnits: 20,
+        otherCostPerOrderKobo: 15_000,
+        otherCostPerUnitKobo: 5_000,
+        targetNetMarginPercent: 28,
+      }),
+    });
+    assert.equal(proSimRes.status, 200);
+    const proSimJson = (await proSimRes.json()) as {
+      simulation: { monthlyAdjustedNetProfitKobo: number };
+      targetScenario: {
+        marketPriceKobo: null;
+        marketPriceStatus: string;
+        recommendedUnitPriceKobo: number;
+      };
+    };
+    assert.equal(proSimJson.targetScenario.marketPriceKobo, null);
+    assert.equal(proSimJson.targetScenario.marketPriceStatus, 'not_connected');
+    assert.ok(proSimJson.targetScenario.recommendedUnitPriceKobo > 500_000);
+
+    const proSmartRes = await fetch(
+      `${baseUrl}/api/v1/analytics/smart-profit?preset=30d&granularity=monthly&otherCostPerOrderKobo=10000&otherCostPerUnitKobo=5000`,
+      { headers: { Authorization: 'Bearer valid-other-verified' } },
+    );
+    assert.equal(proSmartRes.status, 200);
+    const proSmartJson = (await proSmartRes.json()) as {
+      report: {
+        trendAnalysis: { granularity: string };
+        productProfitability: { hasInsufficientData: boolean };
+        priceRecommendations: Array<{ marketPriceKobo: null; scenarios: unknown[] }>;
+        insights: Array<{ sourceType: string; metricBasis: string }>;
+      };
+    };
+    assert.equal(proSmartJson.report.trendAnalysis.granularity, 'monthly');
+    assert.equal(proSmartJson.report.productProfitability.hasInsufficientData, true);
+    assert.ok(proSmartJson.report.priceRecommendations.every((r) => r.marketPriceKobo === null && r.scenarios.length === 5));
+    assert.ok(proSmartJson.report.insights.every((i) => Boolean(i.sourceType) && Boolean(i.metricBasis)));
+
+    // 3. Part B Virtual Numbers directory (>=125 countries, Starter + Pro eligible, strict supplier cost redaction on public/cross-tenant)
+    const dirStarterRes = await fetch(`${baseUrl}/api/v1/virtual-numbers/countries?search=Nigeria`, {
+      headers: { Authorization: 'Bearer valid-reseller-verified' },
+    });
+    assert.equal(dirStarterRes.status, 200);
+    const dirStarterJson = (await dirStarterRes.json()) as {
+      eligibleForVirtualNumbers: boolean;
+      effectivePlan: string;
+      totalSupportedDirectoryCountries: number;
+      items: Array<{ isoCode: string; startingSupplierCostKobo: number | null; startingSellingPriceKobo: number | null }>;
+    };
+    assert.equal(dirStarterJson.eligibleForVirtualNumbers, true);
+    assert.equal(dirStarterJson.effectivePlan, 'starter');
+    assert.ok(dirStarterJson.totalSupportedDirectoryCountries >= 125);
+    assert.equal(dirStarterJson.items[0].isoCode, 'NG');
+    assert.ok(dirStarterJson.items[0].startingSupplierCostKobo !== null);
+
+    // Public endpoints & audience=public & cross-tenant MUST redact startingSupplierCostKobo & supplierCostKobo
+    const publicDirRes = await fetch(`${baseUrl}/api/v1/public/virtual-numbers/countries?search=US`);
+    assert.equal(publicDirRes.status, 200);
+    const publicDirJson = (await publicDirRes.json()) as {
+      items: Array<{ startingSupplierCostKobo?: number | null; startingSellingPriceKobo: number | null }>;
+    };
+    assert.equal(publicDirJson.items[0].startingSupplierCostKobo ?? null, null);
+    assert.ok((publicDirJson.items[0].startingSellingPriceKobo ?? 0) > 0);
+
+    const publicAvailRes = await fetch(`${baseUrl}/api/v1/public/virtual-numbers/countries/US/availability`);
+    assert.equal(publicAvailRes.status, 200);
+    const publicAvailJson = (await publicAvailRes.json()) as {
+      summary: { services: Array<{ pricing: { supplierCostKobo: number | null; expectedResellerMarginKobo: number | null } | null }> };
+    };
+    assert.equal(publicAvailJson.summary.services[0].pricing?.supplierCostKobo, null);
+    assert.equal(publicAvailJson.summary.services[0].pricing?.expectedResellerMarginKobo, null);
+
+    // Non-owner checking another store's directory must also get redacted supplier costs
+    const crossDirRes = await fetch(
+      `${baseUrl}/api/v1/virtual-numbers/countries?storeId=uid-reseller-2&search=US`,
+      { headers: { Authorization: 'Bearer valid-reseller-verified' } },
+    );
+    assert.equal(crossDirRes.status, 200);
+    const crossDirJson = (await crossDirRes.json()) as {
+      items: Array<{ startingSupplierCostKobo: number | null }>;
+    };
+    assert.equal(crossDirJson.items[0].startingSupplierCostKobo, null);
+
+    // 4. Reject unavailable, unsupported, and integration-pending corridors on check-availability & checkout
+    for (const [isoCode, serviceCode, expectedStatus] of [
+      ['GB', 'telegram', 409], // temporarily_unavailable
+      ['CA', 'telegram', 422], // unsupported
+      ['BR', 'whatsapp_business', 409], // supplier_integration_pending
+    ] as const) {
+      const checkRes = await fetch(`${baseUrl}/api/v1/virtual-numbers/check-availability`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isoCode, serviceCode }),
+      });
+      assert.equal(checkRes.status, 200);
+      assert.equal(((await checkRes.json()) as { available: boolean }).available, false);
+
+      const badCheckout = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: 'prod-01',
+          quantity: 1,
+          idempotencyKey: `bad_${isoCode}_${serviceCode}`,
+          virtualNumberSelection: { isoCode, serviceCode },
+        }),
+      });
+      assert.equal(badCheckout.status, expectedStatus);
+    }
+
+    // 5. Starter checkout with US Virtual Number + idempotencyKey deduplication + conflict
+    const vnOrder1Res = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'prod-01',
+        quantity: 1,
+        idempotencyKey: 'vn-checkout-key-1',
+        virtualNumberSelection: { isoCode: 'US', serviceCode: 'whatsapp_business', numberType: 'local' },
+      }),
+    });
+    assert.equal(vnOrder1Res.status, 201);
+    const vnOrder1 = ((await vnOrder1Res.json()) as {
+      order: { orderId: string; virtualNumberSelection?: { isoCode: string; reservationId: string } };
+    }).order;
+    assert.equal(vnOrder1.virtualNumberSelection?.isoCode, 'US');
+    assert.ok(vnOrder1.virtualNumberSelection?.reservationId);
+
+    // Identical retry with same idempotencyKey returns existing order cleanly (no duplicate order/allocation)
+    const vnReplayRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'prod-01',
+        quantity: 1,
+        idempotencyKey: 'vn-checkout-key-1',
+        virtualNumberSelection: { isoCode: 'US', serviceCode: 'whatsapp_business', numberType: 'local' },
+      }),
+    });
+    assert.equal(vnReplayRes.status, 200);
+    const vnReplayJson = (await vnReplayRes.json()) as {
+      idempotent: boolean;
+      order: { orderId: string };
+    };
+    assert.equal(vnReplayJson.idempotent, true);
+    assert.equal(vnReplayJson.order.orderId, vnOrder1.orderId);
+
+    // Different payload with SAME idempotencyKey returns 409 IDEMPOTENCY_KEY_CONFLICT
+    const vnConflictRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'prod-01',
+        quantity: 2,
+        idempotencyKey: 'vn-checkout-key-1',
+        virtualNumberSelection: { isoCode: 'US', serviceCode: 'whatsapp_business', numberType: 'local' },
+      }),
+    });
+    assert.equal(vnConflictRes.status, 409);
+
+    // Different idempotencyKey for SAME active US corridor blocks duplicate allocation (409)
+    const dupAllocRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'prod-01',
+        quantity: 1,
+        idempotencyKey: 'vn-checkout-key-2',
+        virtualNumberSelection: { isoCode: 'US', serviceCode: 'whatsapp_business', numberType: 'local' },
+      }),
+    });
+    assert.equal(dupAllocRes.status, 409);
+    assert.equal(
+      ((await dupAllocRes.json()) as { error: { code: string } }).error.code,
+      'DUPLICATE_VIRTUAL_NUMBER_ALLOCATION',
+    );
+
+    // 6. Reservation expiry rejects late payment verification, while cancel releases reservation
+    fakeClockMs += 30_000;
+    const lateVerify = await fetch(`${baseUrl}/api/v1/orders/${vnOrder1.orderId}/verify-payment`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ simulatedOutcome: 'paid' }),
+    });
+    assert.equal(lateVerify.status, 409);
+    assert.equal(((await lateVerify.json()) as { error: { code: string } }).error.code, 'RESERVATION_EXPIRED');
+
+    // Fresh GB WhatsApp order -> cancel before live activation -> allows new GB order -> pay -> transition processing -> cancel blocked (409)
+    const gbOrderRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId: 'prod-01',
+        quantity: 1,
+        idempotencyKey: 'vn-gb-1',
+        virtualNumberSelection: { isoCode: 'GB', serviceCode: 'whatsapp_business' },
+      }),
+    });
+    assert.equal(gbOrderRes.status, 201);
+    const gbOrderId = ((await gbOrderRes.json()) as { order: { orderId: string } }).order.orderId;
+
+    const cxlRes = await fetch(`${baseUrl}/api/v1/orders/${gbOrderId}/virtual-number/cancel`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Changed mind before activation' }),
+    });
+    assert.equal(cxlRes.status, 200);
+    assert.equal(((await cxlRes.json()) as { order: { orderStatus: string } }).order.orderStatus, 'failed');
+
+    // Non-virtual-number order compatibility (prod-02 without virtualNumberSelection works identically)
+    const legacyStyleOrderRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'prod-02', quantity: 1 }),
+    });
+    assert.equal(legacyStyleOrderRes.status, 201);
+  });
+});
+
+test('Introductory 15% first-month promo enforces server-only pricing, blocks re-registration/cancellation abuse, preserves renewals, and keeps quarterly/yearly unchanged', async () => {
+  const firestore = createInMemoryFirestore();
+  const verifyToken: VerifyTokenFn = async (token) => {
+    if (token === 'token-starter-new') {
+      return { uid: 'uid-starter-1', email: 'new.starter@example.com', emailVerified: true, name: 'Starter One', idToken: token };
+    }
+    if (token === 'token-pro-new') {
+      return { uid: 'uid-pro-1', email: 'jane.doe@gmail.com', emailVerified: true, name: 'Pro One', idToken: token };
+    }
+    if (token === 'token-pro-reregister') {
+      return { uid: 'uid-pro-2', email: 'janedoe+retry@googlemail.com', emailVerified: true, name: 'Pro Retry', idToken: token };
+    }
+    throw new ApiHttpError(401, 'AUTH_TOKEN_INVALID', 'Invalid token');
+  };
+
+  const app = createServerApp({ nodeEnv: 'test', verifyToken, firestoreClient: firestore });
+  await withTestServer(app, async (baseUrl) => {
+    // 1. Eligible Starter monthly subscriber receives 15% off automatically (₦4,250 = 425000 kobo)
+    const me1 = await fetch(`${baseUrl}/api/v1/subscriptions/me`, {
+      headers: { Authorization: 'Bearer token-starter-new' },
+    });
+    assert.equal(me1.status, 200);
+    const me1Json = (await me1.json()) as {
+      introPromo: {
+        eligible: boolean;
+        alreadyRedeemed: boolean;
+        starter: { amountKobo: number; originalAmountKobo: number; discountAmountKobo: number; renewalAmountKobo: number };
+        pro: { amountKobo: number; originalAmountKobo: number; discountAmountKobo: number; renewalAmountKobo: number };
+      };
+    };
+    assert.equal(me1Json.introPromo.eligible, true);
+    assert.equal(me1Json.introPromo.alreadyRedeemed, false);
+    assert.equal(me1Json.introPromo.starter.amountKobo, 425000);
+    assert.equal(me1Json.introPromo.starter.originalAmountKobo, 500000);
+    assert.equal(me1Json.introPromo.starter.discountAmountKobo, 75000);
+    assert.equal(me1Json.introPromo.starter.renewalAmountKobo, 500000);
+    assert.equal(me1Json.introPromo.pro.amountKobo, 1530000);
+    assert.equal(me1Json.introPromo.pro.originalAmountKobo, 1800000);
+    assert.equal(me1Json.introPromo.pro.discountAmountKobo, 270000);
+    assert.equal(me1Json.introPromo.pro.renewalAmountKobo, 1800000);
+
+    // 2. Forged frontend discount/amount fields are completely ignored
+    const starterInit = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-starter-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        planId: 'starter',
+        billingPeriod: 'monthly',
+        channel: 'card',
+        amountKobo: 100,
+        discountAmountKobo: 499900,
+        introPromoApplied: true,
+      }),
+    });
+    assert.equal(starterInit.status, 201);
+    const starterInitJson = (await starterInit.json()) as {
+      payment: {
+        reference: string;
+        amountKobo: number;
+        originalAmountKobo: number;
+        discountAmountKobo: number;
+        renewalAmountKobo: number;
+        introPromoApplied: boolean;
+        introPromoCode: string;
+      };
+    };
+    assert.equal(starterInitJson.payment.amountKobo, 425000);
+    assert.equal(starterInitJson.payment.originalAmountKobo, 500000);
+    assert.equal(starterInitJson.payment.discountAmountKobo, 75000);
+    assert.equal(starterInitJson.payment.renewalAmountKobo, 500000);
+    assert.equal(starterInitJson.payment.introPromoApplied, true);
+    assert.equal(starterInitJson.payment.introPromoCode, 'FIRST_MONTH_15');
+
+    // Second concurrent pending promo attempt for same Starter user before paying #1
+    const starterInitDup = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-starter-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        planId: 'starter',
+        billingPeriod: 'monthly',
+        channel: 'bank_transfer',
+      }),
+    });
+    assert.equal(starterInitDup.status, 201);
+    const starterInitDupRef = ((await starterInitDup.json()) as { payment: { reference: string } }).payment.reference;
+
+    // Verify first payment succeeds and redeems promo atomically
+    const verify1 = await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-starter-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: starterInitJson.payment.reference, simulatedOutcome: 'success' }),
+    });
+    assert.equal(verify1.status, 200);
+    const verify1Json = (await verify1.json()) as {
+      subscription: { amountKobo: number; renewalAmountKobo: number; introPromoRedeemed: boolean; liveBillingActive: boolean };
+      introPromo: { eligible: boolean; alreadyRedeemed: boolean };
+    };
+    assert.equal(verify1Json.subscription.amountKobo, 425000);
+    assert.equal(verify1Json.subscription.renewalAmountKobo, 500000);
+    assert.equal(verify1Json.subscription.introPromoRedeemed, true);
+    assert.equal(verify1Json.subscription.liveBillingActive, false);
+    assert.equal(verify1Json.introPromo.eligible, false);
+    assert.equal(verify1Json.introPromo.alreadyRedeemed, true);
+
+    // Verifying the second concurrent pending discounted reference is blocked with 409 INTRO_PROMO_ALREADY_REDEEMED
+    const verifyDup = await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-starter-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: starterInitDupRef, simulatedOutcome: 'success' }),
+    });
+    assert.equal(verifyDup.status, 409);
+    assert.equal(((await verifyDup.json()) as { error: { code: string } }).error.code, 'INTRO_PROMO_ALREADY_REDEEMED');
+
+    // Simulate cancellation; next monthly payment must charge full normal price (500000 kobo)
+    await firestore.updateDocFields('subscriptions/uid-starter-1', { status: 'cancelled' });
+    const starterRenewInit = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-starter-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'starter', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    assert.equal(starterRenewInit.status, 201);
+    const starterRenewJson = (await starterRenewInit.json()) as {
+      payment: { reference: string; amountKobo: number; discountAmountKobo: number; introPromoApplied: boolean };
+    };
+    assert.equal(starterRenewJson.payment.amountKobo, 500000);
+    assert.equal(starterRenewJson.payment.discountAmountKobo, 0);
+    assert.equal(starterRenewJson.payment.introPromoApplied, false);
+
+    // 3. Pro: failed first attempt does NOT consume promo; retry gets ₦15,300 (1530000 kobo)
+    const proFailInit = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const proFailRef = ((await proFailInit.json()) as { payment: { reference: string } }).payment.reference;
+    const proFailVerify = await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: proFailRef, simulatedOutcome: 'failed' }),
+    });
+    assert.equal(proFailVerify.status, 200);
+
+    // Quarterly & Yearly do NOT stack the 15% promo even while still eligible
+    const proQ = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'quarterly', channel: 'card' }),
+    });
+    const proQJson = (await proQ.json()) as { payment: { amountKobo: number; introPromoApplied: boolean } };
+    assert.equal(proQJson.payment.amountKobo, 4860000);
+    assert.equal(proQJson.payment.introPromoApplied, false);
+
+    const proY = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'yearly', channel: 'card' }),
+    });
+    const proYJson = (await proY.json()) as { payment: { amountKobo: number; introPromoApplied: boolean } };
+    assert.equal(proYJson.payment.amountKobo, 18000000);
+    assert.equal(proYJson.payment.introPromoApplied, false);
+
+    // Retry Pro monthly -> STILL gets 15% off (1530000 kobo)
+    const proRetryInit = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const proRetryJson = (await proRetryInit.json()) as {
+      payment: { reference: string; amountKobo: number; renewalAmountKobo: number; introPromoApplied: boolean };
+    };
+    assert.equal(proRetryJson.payment.amountKobo, 1530000);
+    assert.equal(proRetryJson.payment.renewalAmountKobo, 1800000);
+    assert.equal(proRetryJson.payment.introPromoApplied, true);
+
+    const proRetryVerify = await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-new', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: proRetryJson.payment.reference, simulatedOutcome: 'success' }),
+    });
+    assert.equal(proRetryVerify.status, 200);
+
+    // 4. Re-registration under a brand-new UID with same canonical Gmail address is blocked from repeating promo
+    const reregMe = await fetch(`${baseUrl}/api/v1/subscriptions/me`, {
+      headers: { Authorization: 'Bearer token-pro-reregister' },
+    });
+    assert.equal(reregMe.status, 200);
+    const reregMeJson = (await reregMe.json()) as { introPromo: { eligible: boolean; alreadyRedeemed: boolean } };
+    assert.equal(reregMeJson.introPromo.eligible, false);
+    assert.equal(reregMeJson.introPromo.alreadyRedeemed, true);
+
+    const reregInit = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-reregister', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const reregInitJson = (await reregInit.json()) as {
+      payment: { amountKobo: number; discountAmountKobo: number; introPromoApplied: boolean };
+    };
+    assert.equal(reregInitJson.payment.amountKobo, 1800000);
+    assert.equal(reregInitJson.payment.discountAmountKobo, 0);
+    assert.equal(reregInitJson.payment.introPromoApplied, false);
+
+    // 5. Legacy payment record without introPromoApplied still verifies cleanly at standard monthly amount
+    const legacyRef = 'HH-SUB-LEGACY-0001';
+    await firestore.createDoc(`subscriptionPayments/${legacyRef}`, {
+      reference: legacyRef,
+      uid: 'uid-pro-reregister',
+      planId: 'starter',
+      billingPeriod: 'monthly',
+      channel: 'card',
+      provider: 'paystack',
+      environment: 'sandbox',
+      liveChargeExecuted: false,
+      currency: 'NGN',
+      amountKobo: 500000,
+      status: 'pending',
+      idempotencyKey: 'legacy-idem-01',
+      serverVerified: false,
+      serverProof: '',
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      verifiedAt: '',
+    });
+    await firestore.updateDocFields(`subscriptionPayments/${legacyRef}`, { uid: 'uid-pro-2' });
+    const legacyVerify = await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer token-pro-reregister', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: legacyRef, simulatedOutcome: 'success' }),
+    });
+    assert.equal(legacyVerify.status, 200);
+    const legacyVerifyJson = (await legacyVerify.json()) as {
+      subscription: { amountKobo: number; introPromoApplied: boolean };
+    };
+    assert.equal(legacyVerifyJson.subscription.amountKobo, 500000);
+    assert.equal(legacyVerifyJson.subscription.introPromoApplied, false);
+  });
+});
+
+test('M11 Phase 1: unified /admins/{uid} RBAC, supplier approval enforcement, suspension cascade preserving orders, betting rejection, and audit rules', async () => {
+  const firestore = createInMemoryFirestore();
+  const verifyToken: VerifyTokenFn = async (token) => {
+    if (token === 'm11-spoofed-role') {
+      return { uid: 'uid-spoofed-role', email: 'spoofed@example.com', emailVerified: true, name: 'Spoofed', idToken: token };
+    }
+    if (token === 'm11-bad-marker') {
+      return { uid: 'uid-bad-marker', email: 'badmarker@example.com', emailVerified: true, name: 'Bad Marker', idToken: token };
+    }
+    if (token === 'm11-valid-marker') {
+      return { uid: 'uid-valid-marker', email: 'opsadmin@example.com', emailVerified: true, name: 'Ops Admin', idToken: token };
+    }
+    if (token === 'm11-bootstrap') {
+      return { uid: 'uid-bootstrap', email: 'abdullahimoyo66@gmail.com', emailVerified: true, name: 'Bootstrap Admin', idToken: token };
+    }
+    if (token === 'm11-supplier') {
+      return { uid: 'uid-m11-sup', email: 'gaming-supplier@example.com', emailVerified: true, name: 'Gaming Supplier', idToken: token };
+    }
+    if (token === 'm11-bet-supplier') {
+      return { uid: 'uid-m11-bet', email: 'bet@example.com', emailVerified: true, name: 'Bet Sup', idToken: token };
+    }
+    if (token === 'm11-buyer') {
+      return { uid: 'uid-m11-buyer', email: 'buyer-m11@example.com', emailVerified: true, name: 'Buyer', idToken: token };
+    }
+    throw new ApiHttpError(401, 'AUTH_TOKEN_INVALID', 'Invalid token');
+  };
+
+  // Seed user docs & admin markers
+  await firestore.createDoc('users/uid-spoofed-role', { uid: 'uid-spoofed-role', role: 'admin', email: 'spoofed@example.com' });
+  await firestore.createDoc('admins/uid-bad-marker', { uid: 'someone-else', grantedAt: 'not-a-date' });
+  await firestore.createDoc('admins/uid-valid-marker', { uid: 'uid-valid-marker', grantedAt: '2026-12-01T00:00:00.000Z' });
+  // Seed active Pro store + subscription for buyer checkout
+  await firestore.createDoc('stores/uid-m11-buyer', {
+    storeId: 'uid-m11-buyer',
+    ownerUid: 'uid-m11-buyer',
+    storeName: 'M11 Gaming Store',
+    storeSlug: 'm11-gaming',
+    defaultMarkupPercent: 40,
+  });
+  await firestore.createDoc('subscriptions/uid-m11-buyer', {
+    uid: 'uid-m11-buyer',
+    planId: 'pro',
+    billingPeriod: 'monthly',
+    status: 'active',
+    currentPeriodEnd: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+    liveBillingActive: false,
+  });
+
+  const app = createServerApp({ nodeEnv: 'test', verifyToken, firestoreClient: firestore });
+  await withTestServer(app, async (baseUrl) => {
+    // 1. Spoofed users/{uid}.role='admin' WITHOUT /admins/{uid} marker is DENIED
+    const spoofedMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: 'Bearer m11-spoofed-role' },
+    });
+    assert.equal(spoofedMe.status, 200);
+    const spoofedMeJson = (await spoofedMe.json()) as { isAdmin: boolean; adminAuthority: string };
+    assert.equal(spoofedMeJson.isAdmin, false);
+    assert.equal(spoofedMeJson.adminAuthority, 'none');
+
+    const spoofedAdminRes = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: 'Bearer m11-spoofed-role' },
+    });
+    assert.equal(spoofedAdminRes.status, 403);
+    assert.equal(((await spoofedAdminRes.json()) as { error: { code: string } }).error.code, 'FORBIDDEN_ADMIN_ONLY');
+
+    // 2. Malformed /admins/{uid} marker is DENIED
+    const badMarkerRes = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: 'Bearer m11-bad-marker' },
+    });
+    assert.equal(badMarkerRes.status, 403);
+
+    // 3. Valid /admins/{uid} marker is GRANTED with source 'admin_marker'
+    const validMarkerRes = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: 'Bearer m11-valid-marker' },
+    });
+    assert.equal(validMarkerRes.status, 200);
+    const validMarkerJson = (await validMarkerRes.json()) as { adminAuthority: string; hasAdminMarker: boolean };
+    assert.equal(validMarkerJson.adminAuthority, 'admin_marker');
+    assert.equal(validMarkerJson.hasAdminMarker, true);
+
+    // 4. Bootstrap admin fallback prevents lockout when marker not yet seeded
+    const bootRes = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: 'Bearer m11-bootstrap' },
+    });
+    assert.equal(bootRes.status, 200);
+    const bootJson = (await bootRes.json()) as { adminAuthority: string; hasAdminMarker: boolean };
+    assert.equal(bootJson.adminAuthority, 'bootstrap_email');
+    assert.equal(bootJson.hasAdminMarker, false);
+
+    // 5. Betting supplier registration is BLOCKED on backend
+    const betSupRes = await fetch(`${baseUrl}/api/v1/suppliers/register`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-bet-supplier', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        businessName: 'Bet9ja Instant Funding Hub',
+        contactEmail: 'bet@example.com',
+        contactPhone: '+2348000000000',
+        categoriesSupported: ['Digital gift cards'],
+        complianceAttestationAccepted: true,
+      }),
+    });
+    assert.equal(betSupRes.status, 400);
+    assert.equal(((await betSupRes.json()) as { error: { code: string } }).error.code, 'POLICY_VIOLATION');
+
+    // 6. Legitimate gaming supplier registers & gets approved by valid-marker admin
+    const supReg = await fetch(`${baseUrl}/api/v1/suppliers/register`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-supplier', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        businessName: 'Authorised Gaming Distribution NG',
+        contactEmail: 'gaming-supplier@example.com',
+        contactPhone: '+2348011111111',
+        categoriesSupported: ['Gaming products'],
+        complianceAttestationAccepted: true,
+      }),
+    });
+    assert.equal(supReg.status, 201);
+
+    const supApprove = await fetch(`${baseUrl}/api/v1/admin/suppliers/uid-m11-sup/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-valid-marker', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approved', reviewNotes: 'Verified partner.' }),
+    });
+    assert.equal(supApprove.status, 200);
+
+    // 7. Approved supplier submitting betting product (including obfuscated metadata) is BLOCKED
+    const betProdRes = await fetch(`${baseUrl}/api/v1/suppliers/products`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-supplier', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Prepaid Credit Voucher',
+        description: 'Fast instant voucher delivery.',
+        category: 'Gaming products',
+        supplierCostKobo: 500000,
+        suggestedSellingPriceKobo: 700000,
+        metadata: { target: '1-x-B3t', purpose: 'sports betting wallet' },
+      }),
+    });
+    assert.equal(betProdRes.status, 400);
+    assert.equal(((await betProdRes.json()) as { error: { code: string } }).error.code, 'POLICY_VIOLATION');
+
+    // 8. Legitimate CODM CP Top-Up submission succeeds & admin approves
+    const codmSub = await fetch(`${baseUrl}/api/v1/suppliers/products`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-supplier', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'CODM 880 CP Official Top-Up',
+        description: 'Authorised Call of Duty Mobile CP voucher pack.',
+        category: 'Gaming products',
+        supplierCostKobo: 600000,
+        suggestedSellingPriceKobo: 840000,
+      }),
+    });
+    assert.equal(codmSub.status, 201);
+    const codmProdId = ((await codmSub.json()) as { product: { productId: string } }).product.productId;
+
+    const prodApprove = await fetch(`${baseUrl}/api/v1/admin/products/${codmProdId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-valid-marker', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'active', reviewNotes: 'Approved CODM listing.' }),
+    });
+    assert.equal(prodApprove.status, 200);
+
+    // 9. Buyer places an order before suspension (captures immutable Option A kobo snapshot)
+    const orderRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-buyer', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: codmProdId, quantity: 1 }),
+    });
+    assert.equal(orderRes.status, 201);
+    const orderBefore = ((await orderRes.json()) as {
+      order: { orderId: string; totalAmountKobo: number; platformFeeKobo: number; gatewayFeeKobo: number; resellerEarningsKobo: number };
+    }).order;
+    assert.equal(orderBefore.totalAmountKobo, 840000);
+    assert.equal(orderBefore.platformFeeKobo, 21000); // exact 2.5%
+
+    // 10. Non-admin cannot suspend supplier
+    const unauthSuspend = await fetch(`${baseUrl}/api/v1/admin/suppliers/uid-m11-sup/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-spoofed-role', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'suspended', reviewNotes: 'Unauthorized attempt.' }),
+    });
+    assert.equal(unauthSuspend.status, 403);
+
+    // 11. Admin suspends supplier -> active listing cascades to draft, new orders blocked, historical order untouched
+    const suspendRes = await fetch(`${baseUrl}/api/v1/admin/suppliers/uid-m11-sup/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-valid-marker', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'suspended', reviewNotes: 'Compliance SLA audit hold.' }),
+    });
+    assert.equal(suspendRes.status, 200);
+    const suspendJson = (await suspendRes.json()) as { deactivatedProductCount: number; affectedProductIds: string[] };
+    assert.equal(suspendJson.deactivatedProductCount, 1);
+    assert.deepEqual(suspendJson.affectedProductIds, [codmProdId]);
+
+    const pausedProductDoc = await firestore.getDoc(`products/${codmProdId}`, 'm11-valid-marker');
+    assert.equal(pausedProductDoc?.status, 'draft');
+
+    // New order for suspended supplier's paused listing is blocked
+    const blockedOrderRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-buyer', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: codmProdId, quantity: 1 }),
+    });
+    assert.equal(blockedOrderRes.status, 404);
+
+    // Historical order snapshot remains intact
+    const orderAfter = await firestore.getDoc(`orders/${orderBefore.orderId}`, 'm11-buyer');
+    assert.equal(orderAfter?.totalAmountKobo, orderBefore.totalAmountKobo);
+    assert.equal(orderAfter?.platformFeeKobo, orderBefore.platformFeeKobo);
+    assert.equal(orderAfter?.gatewayFeeKobo, orderBefore.gatewayFeeKobo);
+    assert.equal(orderAfter?.resellerEarningsKobo, orderBefore.resellerEarningsKobo);
+
+    // 12. Re-activating product while supplier is suspended is BLOCKED (409 SUPPLIER_NOT_APPROVED) + audit logged
+    const reactivateBlocked = await fetch(`${baseUrl}/api/v1/admin/products/${codmProdId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer m11-valid-marker', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'active', reviewNotes: 'Attempted premature activation.' }),
+    });
+    assert.equal(reactivateBlocked.status, 409);
+    assert.equal(((await reactivateBlocked.json()) as { error: { code: string } }).error.code, 'SUPPLIER_NOT_APPROVED');
+
+    const auditRows = await firestore.runQuery({ collectionId: 'auditLogs', limit: 50 }, 'm11-valid-marker');
+    const actions = auditRows.map((r) => String(r.data.action));
+    assert.ok(actions.includes('admin_supplier_suspended'));
+    assert.ok(actions.includes('admin_product_activation_blocked'));
+    const suspendLog = auditRows.find((r) => r.data.action === 'admin_supplier_suspended');
+    assert.ok(String(suspendLog?.data.summary).includes('Compliance SLA audit hold.'));
+    assert.ok(String(suspendLog?.data.summary).includes(codmProdId));
+  });
+
+  // 13. Static assertions verifying firestore.rules hardens admin markers, audit log prefixes, and product activation
+  const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.ok(rulesText.includes('function hasValidAdminMarker()'));
+  assert.ok(rulesText.includes("data.uid == request.auth.uid"));
+  assert.ok(rulesText.includes("data.grantedAt is timestamp"));
+  assert.ok(rulesText.includes("!incoming().action.matches('^(admin|platform|system|ledger_admin)_.*')"));
+  assert.ok(rulesText.includes("get(/databases/$(database)/documents/suppliers/$(existing().supplierId)).data.approvalStatus == 'approved'"));
+});
+
 
 
 

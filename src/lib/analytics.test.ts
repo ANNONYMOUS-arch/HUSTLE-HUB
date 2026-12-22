@@ -490,3 +490,129 @@ test('M9 Hardening: P&L CSV export populates all daily columns, computes exact g
   );
 });
 
+import { computeCustomTargetMarginScenario } from './profitEngine.ts';
+
+test('M10.A1/A2/A3/A4/A5 Smart Profit Engine computes extra costs, target margin without market feed, 6 profitability panels, weekly/monthly trends, and provenance tags', () => {
+  // Custom target margin scenario keeps marketPriceKobo strictly null
+  const target = computeCustomTargetMarginScenario({
+    unitCostKobo: 600_000,
+    targetNetMarginPercent: 25,
+    otherCostPerOrderKobo: 25_000,
+    otherCostPerUnitKobo: 10_000,
+  });
+  assert.equal(target.marketPriceKobo, null);
+  assert.equal(target.marketPriceStatus, 'not_connected');
+  assert.ok(target.recommendedUnitPriceKobo > 600_000);
+  assert.ok(target.simulation.adjustedNetMarginPercent >= 25);
+
+  const ord1 = makeAnalyticsOrder({
+    orderId: 'HH-ORD-M10-1',
+    productId: 'prod-01',
+    productName: 'Business Virtual Number',
+    category: 'Virtual numbers',
+    quantity: 2,
+    totalAmountKobo: 1_700_000,
+    totalCostKobo: 1_220_000,
+    platformFeeKobo: 42_500,
+    gatewayFeeKobo: 35_500,
+    totalFeesKobo: 78_000,
+    feeKobo: 78_000,
+    grossMarginKobo: 402_000,
+    resellerEarningsKobo: 402_000,
+    createdAt: '2026-12-03T10:00:00.000Z',
+  });
+  const ord2 = makeAnalyticsOrder({
+    orderId: 'HH-ORD-M10-2',
+    productId: 'prod-09',
+    productName: 'Call of Duty Mobile (CODM) CP Top-Up — Demo Listing',
+    category: 'Gaming products',
+    subscriptionEligibility: 'pro_only',
+    quantity: 1,
+    unitSellingPriceKobo: 720_000,
+    unitCostKobo: 680_000,
+    platformFeeKobo: 18_000,
+    gatewayFeeKobo: 20_800,
+    totalFeesKobo: 38_800,
+    feeKobo: 38_800,
+    totalAmountKobo: 720_000,
+    totalCostKobo: 680_000,
+    grossMarginKobo: 1_200,
+    resellerEarningsKobo: 1_200, // weak ~0.2% margin (<12%)
+    createdAt: '2026-12-10T11:00:00.000Z',
+  });
+
+  const pay1 = buildOrderPaymentLedgerTransaction({ order: ord1, actorUid: 'uid-buyer-1' });
+  const stl1 = buildOrderSettlementLedgerTransaction({ order: ord1, actorUid: 'uid-reseller-1' });
+  const pay2 = buildOrderPaymentLedgerTransaction({ order: ord2, actorUid: 'uid-buyer-1' });
+  const stl2 = buildOrderSettlementLedgerTransaction({ order: ord2, actorUid: 'uid-reseller-1' });
+
+  const report = buildSmartProfitEngineReport({
+    resellerId: 'uid-reseller-1',
+    orders: [ord1, ord2],
+    ledgerTransactions: [pay1, stl1, pay2, stl2],
+    referrals: [
+      {
+        referralId: 'ref-m10-1',
+        resellerId: 'uid-reseller-1',
+        orderId: 'HH-ORD-M10-1',
+        referrerUid: 'uid-ref-1',
+        referrerEmail: 'ref@example.com',
+        referredCustomerUid: 'uid-buyer-1',
+        referredCustomerEmail: 'chidi@example.com',
+        referralCode: 'HHREF-M10',
+        rewardAmountKobo: 30_000,
+        orderEarningsKobo: 402_000,
+        status: 'qualified',
+        rejectionReason: '',
+        createdAt: '2026-12-03T10:05:00.000Z',
+      },
+    ],
+    catalog: CANONICAL_DEMO_PRODUCTS,
+    planId: 'pro',
+    storeDraft: { defaultMarkupPercent: 50, productPriceOverrides: {} },
+    filters: { preset: 'custom', startDate: '2026-12-01', endDate: '2026-12-15' },
+    otherCostPerOrderKobo: 10_000, // 2 paid orders -> 20,000
+    otherCostPerUnitKobo: 5_000, // 3 sold units -> 15,000
+    trendGranularity: 'weekly',
+  });
+
+  // Ledger net profit: 402,000 + 1,200 = 403,200
+  // Custom costs: 20,000 + 15,000 = 35,000; Referral rewards: 30,000
+  // Adjusted net profit: 403,200 - 35,000 - 30,000 = 338,200 (distinct from ledger balance!)
+  assert.equal(report.actualProfit.periodKpis.netProfitKobo, 403_200);
+  assert.equal(report.actualProfit.ledgerSummary.availableBalanceKobo, 403_200);
+  assert.equal(report.actualProfit.additionalPromoOrCustomCostsKobo, 35_000);
+  assert.equal(report.actualProfit.qualifiedReferralRewardsKobo, 30_000);
+  assert.equal(report.actualProfit.adjustedNetProfitKobo, 338_200);
+  assert.equal(report.actualProfit.reconciledFromLedger, true);
+
+  // Market price stays null across all recommendations, each with 5 scenarios
+  assert.ok(report.priceRecommendations.every((r) => r.marketPriceKobo === null));
+  assert.ok(report.priceRecommendations.every((r) => r.marketPriceStatus === 'not_connected'));
+  assert.ok(report.priceRecommendations.every((r) => r.scenarios.length === 5));
+
+  // 6 profitability panels
+  assert.equal(report.productProfitability.hasInsufficientData, false);
+  assert.equal(report.productProfitability.highestNetProfit[0].productId, 'prod-01');
+  assert.equal(report.productProfitability.highestRevenue[0].productId, 'prod-01');
+  assert.equal(report.productProfitability.lowestMargin[0].productId, 'prod-09');
+  assert.ok(report.productProfitability.weakOrNegativeProfitability.some((p) => p.productId === 'prod-09'));
+  assert.ok(report.productProfitability.needsPriceAdjustment.some((p) => p.productId === 'prod-09'));
+
+  // Weekly trend + period comparison + insight provenance
+  assert.equal(report.trendAnalysis.granularity, 'weekly');
+  assert.ok(report.trendAnalysis.series.length >= 2);
+  assert.ok(report.trendAnalysis.series[0].bucketKey.includes('-W'));
+  assert.equal(report.trendAnalysis.periodComparison.hasPreviousWindow, true);
+  assert.ok(
+    report.insights.every(
+      (i) =>
+        (i.sourceType === 'verified_actual' ||
+          i.sourceType === 'sandbox_estimate' ||
+          i.sourceType === 'rule_suggestion') &&
+        i.metricBasis.length > 0,
+    ),
+  );
+});
+
+

@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ALLOWED_SUBSCRIPTION_AMOUNTS_KOBO,
+  buildIntroPromoSummary,
   canTransitionPaymentStatus,
   computeSubscriptionExpiryIso,
   evaluateSubscriptionEntitlements,
   formatKoboAsNaira,
   generateSubscriptionReference,
   getPlanPricingKobo,
+  INTRO_MONTHLY_PROMO_CODE,
   nairaToKobo,
+  normalizeEmailForPromo,
   PAYMENT_PROVIDER_COMPARISON,
 } from './payments.ts';
 
@@ -22,10 +25,62 @@ test('M3 pricing in integer kobo matches confirmed Naira pricing across all bill
   assert.equal(getPlanPricingKobo('pro', 'quarterly').amountKobo, 4860000);
   assert.equal(getPlanPricingKobo('pro', 'yearly').amountKobo, 18000000);
 
-  assert.equal(ALLOWED_SUBSCRIPTION_AMOUNTS_KOBO.size, 6);
+  assert.equal(ALLOWED_SUBSCRIPTION_AMOUNTS_KOBO.size, 8);
+  assert.ok(ALLOWED_SUBSCRIPTION_AMOUNTS_KOBO.has(425000));
+  assert.ok(ALLOWED_SUBSCRIPTION_AMOUNTS_KOBO.has(1530000));
   assert.equal(formatKoboAsNaira(500000), '₦5,000');
+  assert.equal(formatKoboAsNaira(425000), '₦4,250');
+  assert.equal(formatKoboAsNaira(1530000), '₦15,300');
   assert.equal(formatKoboAsNaira(4860000), '₦48,600');
   assert.equal(formatKoboAsNaira(12345), '₦123.45');
+});
+
+test('Introductory 15% first-month promo computes exact integer kobo and never stacks on quarterly/yearly', () => {
+  const starterIntro = getPlanPricingKobo('starter', 'monthly', { introPromoEligible: true });
+  assert.equal(starterIntro.originalAmountKobo, 500000);
+  assert.equal(starterIntro.discountAmountKobo, 75000);
+  assert.equal(starterIntro.amountKobo, 425000);
+  assert.equal(starterIntro.renewalAmountKobo, 500000);
+  assert.equal(starterIntro.introPromoApplied, true);
+  assert.equal(starterIntro.introPromoCode, INTRO_MONTHLY_PROMO_CODE);
+
+  const proIntro = getPlanPricingKobo('pro', 'monthly', { introPromoEligible: true });
+  assert.equal(proIntro.originalAmountKobo, 1800000);
+  assert.equal(proIntro.discountAmountKobo, 270000);
+  assert.equal(proIntro.amountKobo, 1530000);
+  assert.equal(proIntro.renewalAmountKobo, 1800000);
+  assert.equal(proIntro.introPromoApplied, true);
+  assert.equal(proIntro.introPromoCode, INTRO_MONTHLY_PROMO_CODE);
+
+  // Returning/ineligible subscribers pay normal monthly rates
+  const starterRenewal = getPlanPricingKobo('starter', 'monthly', { introPromoEligible: false });
+  assert.equal(starterRenewal.amountKobo, 500000);
+  assert.equal(starterRenewal.discountAmountKobo, 0);
+  assert.equal(starterRenewal.introPromoApplied, false);
+
+  // Quarterly (10%) and Yearly (2 months free) NEVER stack the 15% first-month promo
+  const starterQ = getPlanPricingKobo('starter', 'quarterly', { introPromoEligible: true });
+  assert.equal(starterQ.amountKobo, 1350000);
+  assert.equal(starterQ.introPromoApplied, false);
+  assert.equal(starterQ.renewalAmountKobo, 1350000);
+
+  const proY = getPlanPricingKobo('pro', 'yearly', { introPromoEligible: true });
+  assert.equal(proY.amountKobo, 18000000);
+  assert.equal(proY.introPromoApplied, false);
+  assert.equal(proY.renewalAmountKobo, 18000000);
+
+  const summary = buildIntroPromoSummary({
+    eligible: true,
+    alreadyRedeemed: false,
+    reason: 'Eligible test',
+  });
+  assert.equal(summary.starter.amountKobo, 425000);
+  assert.equal(summary.pro.amountKobo, 1530000);
+
+  // Email canonicalization blocks trivial case/whitespace/Gmail alias duplication
+  assert.equal(normalizeEmailForPromo('  Jane.Doe+promo@googlemail.com '), 'janedoe@gmail.com');
+  assert.equal(normalizeEmailForPromo('janedoe@gmail.com'), 'janedoe@gmail.com');
+  assert.equal(normalizeEmailForPromo('Founder@Shop.ng'), 'founder@shop.ng');
 });
 
 test('M3 payment status state machine enforces valid and terminal transitions', () => {

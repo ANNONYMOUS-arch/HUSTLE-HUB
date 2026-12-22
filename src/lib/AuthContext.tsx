@@ -34,6 +34,7 @@ interface AuthContextValue {
   getIdToken: (forceRefresh?: boolean) => Promise<string | null>;
   signOutUser: () => Promise<void>;
   isAdminUser: boolean;
+  adminAuthority: 'admin_marker' | 'bootstrap_email' | 'none';
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -46,6 +47,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [subscription, setSubscription] = useState<SubscriptionRecord | null>(null);
   const [subscriptionEntitlements, setSubscriptionEntitlements] =
     useState<SubscriptionEntitlements | null>(null);
+  const [serverIsAdmin, setServerIsAdmin] = useState(false);
+  const [adminAuthority, setAdminAuthority] = useState<'admin_marker' | 'bootstrap_email' | 'none'>('none');
 
   const hydrateUserSession = useCallback(
     async (user: User | null, forceRefresh = false) => {
@@ -55,6 +58,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setStoreDraft(null);
         setSubscription(null);
         setSubscriptionEntitlements(null);
+        setServerIsAdmin(false);
+        setAdminAuthority('none');
         setAuthReady(true);
         return { user: null, profile: null, draft: null };
       }
@@ -72,7 +77,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           email: string;
           emailVerified: boolean;
           profile: UserProfile | null;
+          isAdmin?: boolean;
+          adminAuthority?: 'admin_marker' | 'bootstrap_email' | 'none';
         }>('/api/v1/auth/me', { idToken: token });
+
+        setServerIsAdmin(meRes.isAdmin === true);
+        setAdminAuthority(meRes.adminAuthority ?? 'none');
 
         let resolvedProfile = meRes.profile;
         if (!resolvedProfile && activeUser.emailVerified) {
@@ -147,12 +157,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setStoreDraft(null);
     setSubscription(null);
     setSubscriptionEntitlements(null);
+    setServerIsAdmin(false);
+    setAdminAuthority('none');
   }, []);
 
-  const isAdminUser = Boolean(
-    firebaseUser?.emailVerified &&
-      (userProfile?.role === 'admin' || firebaseUser.email === 'abdullahimoyo66@gmail.com'),
-  );
+  const isAdminUser = Boolean(firebaseUser?.emailVerified && serverIsAdmin);
 
   return (
     <AuthContext.Provider
@@ -168,6 +177,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         getIdToken,
         signOutUser,
         isAdminUser,
+        adminAuthority,
       }}
     >
       {children}

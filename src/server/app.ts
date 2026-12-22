@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createApiV1Router } from './apiRouter.ts';
 import type { VerifyTokenFn } from './firebaseAuth.ts';
 import type { FirestoreClient } from './firestoreRest.ts';
+import type { VirtualNumberSupplierAdapter } from './virtualNumbersSupplier.ts';
 
 export interface CreateServerAppOptions {
   nodeEnv?: string;
@@ -16,6 +17,7 @@ export interface CreateServerAppOptions {
   viteMiddleware?: express.RequestHandler;
   verifyToken?: VerifyTokenFn;
   firestoreClient?: FirestoreClient;
+  virtualNumberAdapter?: VirtualNumberSupplierAdapter;
 }
 
 export type RawBodyRequest = Request & { rawBody?: Buffer };
@@ -131,6 +133,7 @@ export function createServerApp(options: CreateServerAppOptions = {}): express.E
     webhookSecret: options.webhookSecret,
     verifyToken: options.verifyToken,
     firestoreClient: options.firestoreClient,
+    virtualNumberAdapter: options.virtualNumberAdapter,
   });
 
   app.use('/api/v1', apiV1Router);

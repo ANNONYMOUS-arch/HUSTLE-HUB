@@ -47,9 +47,10 @@ import { apiRequest } from '../lib/firebase';
 import { formatKoboAsNaira, nairaToKobo } from '../lib/payments';
 import { useRouter } from '../lib/RouterContext';
 import { type StoreDraftState } from '../lib/storeWizard';
+import { VirtualNumbersHub } from '../components/marketplace/VirtualNumbersHub';
 
 type TierFilter = 'All' | AccessTier;
-type MarketplaceTab = 'catalog' | 'supplier-portal';
+type MarketplaceTab = 'catalog' | 'virtual-numbers' | 'supplier-portal';
 
 function CategoryIcon({ category }: { category: string }) {
   const cls = 'w-4 h-4 text-[#0D0F12]';
@@ -88,7 +89,11 @@ export function MarketplacePage() {
   const { search, navigate } = useRouter();
   const { getIdToken, storeDraft, setStoreDraft, subscriptionEntitlements } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<MarketplaceTab>('catalog');
+  const [activeTab, setActiveTab] = useState<MarketplaceTab>(() => {
+    const rawTab = new URLSearchParams(search).get('tab')?.trim();
+    if (rawTab === 'virtual-numbers' || rawTab === 'supplier-portal') return rawTab;
+    return 'catalog';
+  });
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTier, setSelectedTier] = useState<TierFilter>('All');
   const [selectedCategory, setSelectedCategory] = useState(() => {
@@ -101,7 +106,13 @@ export function MarketplacePage() {
   });
 
   useEffect(() => {
-    const rawCat = new URLSearchParams(search).get('category')?.trim();
+    const qs = new URLSearchParams(search);
+    const rawTab = qs.get('tab')?.trim();
+    if (rawTab === 'virtual-numbers' || rawTab === 'supplier-portal') {
+      setActiveTab(rawTab);
+      return;
+    }
+    const rawCat = qs.get('category')?.trim();
     if (!rawCat) return;
     const matched = ALL_DIGITAL_CATEGORIES.find(
       (c) => c.name.toLowerCase() === rawCat.toLowerCase(),
@@ -370,11 +381,11 @@ export function MarketplacePage() {
           title="Marketplace Catalogue & Assistant"
           description="Starter includes Virtual numbers and Mobile airtime and data. Pro unlocks Social media services, Gaming products, Digital gift cards, USA eSIM services, Email addresses, and Proxy services."
           action={
-            <div className="inline-flex p-1 rounded-full bg-white border border-[#E5E5E0]">
+            <div className="inline-flex flex-wrap p-1 rounded-full bg-white border border-[#E5E5E0] gap-1">
               <button
                 type="button"
                 onClick={() => setActiveTab('catalog')}
-                className={`px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                className={`px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
                   activeTab === 'catalog'
                     ? 'bg-[#0D0F12] text-white'
                     : 'text-[#525866] hover:text-[#0D0F12]'
@@ -384,8 +395,19 @@ export function MarketplacePage() {
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab('virtual-numbers')}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                  activeTab === 'virtual-numbers'
+                    ? 'bg-[#0D0F12] text-white'
+                    : 'text-[#525866] hover:text-[#0D0F12]'
+                }`}
+              >
+                Virtual Numbers (138)
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab('supplier-portal')}
-                className={`px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
+                className={`px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer ${
                   activeTab === 'supplier-portal'
                     ? 'bg-[#0D0F12] text-white'
                     : 'text-[#525866] hover:text-[#0D0F12]'
@@ -596,6 +618,15 @@ export function MarketplacePage() {
                           >
                             Details
                           </Button>
+                          {product.category === 'Virtual numbers' && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setActiveTab('virtual-numbers')}
+                            >
+                              138 Countries
+                            </Button>
+                          )}
                           <Button
                             variant={
                               !product.eligibleForCaller
@@ -632,6 +663,8 @@ export function MarketplacePage() {
               </div>
             )}
           </>
+        ) : activeTab === 'virtual-numbers' ? (
+          <VirtualNumbersHub />
         ) : (
           /* SUPPLIER PORTAL TAB */
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

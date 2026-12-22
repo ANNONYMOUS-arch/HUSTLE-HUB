@@ -1,12 +1,15 @@
 import type { FirebaseAppletConfig } from './firebaseAuth.ts';
 import { ApiHttpError } from './app.ts';
 
+export const FIRESTORE_MAX_COMMIT_WRITES = 500;
+
 type FirestoreValue =
   | { stringValue: string }
   | { booleanValue: boolean }
   | { integerValue: string }
   | { doubleValue: number }
   | { timestampValue: string }
+  | { referenceValue: string }
   | { nullValue: null }
   | { arrayValue: { values?: FirestoreValue[] } }
   | { mapValue: { fields?: Record<string, FirestoreValue> } };
@@ -20,7 +23,7 @@ interface FirestoreDocumentResponse {
 
 export interface FirestoreQueryFilter {
   field: string;
-  op?: 'EQUAL' | 'NOT_EQUAL' | 'IN' | 'GREATER_THAN' | 'LESS_THAN';
+  op?: 'EQUAL' | 'NOT_EQUAL' | 'IN' | 'NOT_IN' | 'GREATER_THAN' | 'LESS_THAN';
   value: unknown;
 }
 
@@ -29,6 +32,7 @@ export interface FirestoreQueryOptions {
   filters?: FirestoreQueryFilter[];
   orderByField?: string;
   orderDirection?: 'ASCENDING' | 'DESCENDING';
+  startAfter?: unknown[];
   limit?: number;
 }
 
@@ -104,6 +108,7 @@ function decodeValue(val: FirestoreValue): unknown {
   if ('integerValue' in val) return Number(val.integerValue);
   if ('doubleValue' in val) return val.doubleValue;
   if ('timestampValue' in val) return val.timestampValue;
+  if ('referenceValue' in val) return val.referenceValue;
   if ('nullValue' in val) return null;
   if ('arrayValue' in val) {
     return (val.arrayValue.values ?? []).map((item) => decodeValue(item));
@@ -175,10 +180,34 @@ export function createFirestoreRestClient(config: FirebaseAppletConfig): Firesto
     ) {
       throw new ApiHttpError(409, 'FIRESTORE_CONFLICT', detail);
     }
+    if (
+      res.status === 429 ||
+      rpcStatus === 'RESOURCE_EXHAUSTED'
+    ) {
+      throw new ApiHttpError(429, 'FIRESTORE_RATE_LIMITED', detail);
+    }
+    if (
+      res.status === 503 ||
+      res.status === 504 ||
+      rpcStatus === 'UNAVAILABLE' ||
+      rpcStatus === 'DEADLINE_EXCEEDED'
+    ) {
+      throw new ApiHttpError(503, 'FIRESTORE_UNAVAILABLE', detail);
+    }
     throw new ApiHttpError(res.status >= 500 ? 502 : 400, 'FIRESTORE_ERROR', detail);
   };
 
   const commitWrites = async (writes: FirestoreCommitWrite[], idToken?: string): Promise<void> => {
+    if (writes.length === 0) {
+      return;
+    }
+    if (writes.length > FIRESTORE_MAX_COMMIT_WRITES) {
+      throw new ApiHttpError(
+        400,
+        'FIRESTORE_BATCH_LIMIT_EXCEEDED',
+        `Firestore commit exceeds maximum of ${FIRESTORE_MAX_COMMIT_WRITES} writes (got ${writes.length}). Chunk writes before committing.`,
+      );
+    }
     const formattedWrites = writes.map((w) => {
       const fullName = `${dbRoot}/${w.docPath}`;
       if (w.type === 'delete') {
@@ -330,6 +359,22 @@ export function createFirestoreRestClient(config: FirebaseAppletConfig): Firesto
             direction: query.orderDirection ?? 'DESCENDING',
           },
         ];
+      }
+
+      if (query.startAfter && query.startAfter.length > 0) {
+        const cursorValues = query.startAfter.map((cursorVal, idx) => {
+          if (idx === 0 && query.orderByField === '__name__' && typeof cursorVal === 'string') {
+            const fullRef = cursorVal.includes('/')
+              ? cursorVal
+              : `${dbRoot}/${query.collectionId}/${cursorVal}`;
+            return { referenceValue: fullRef };
+          }
+          return encodeValue(cursorVal);
+        });
+        structuredQuery.startAt = {
+          before: false,
+          values: cursorValues,
+        };
       }
 
       if (query.limit && query.limit > 0) {
