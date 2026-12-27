@@ -1,3 +1,11 @@
+import {
+  INTRO_MONTHLY_DISCOUNT_PERCENT,
+  PRO_MONTHLY_PRICE_NAIRA,
+  STARTER_MONTHLY_PRICE_NAIRA,
+  calculateIntroMonthlyPricing,
+  formatNairaCurrency,
+} from './pricing.ts';
+
 export interface HeroStoreProduct {
   id: string;
   name: string;
@@ -24,8 +32,10 @@ export interface CustomerNeedCard {
   badge: 'EVERY PLAN' | 'PRO';
   ctaLabel?: string;
   ctaTargetCategory?: string;
+  ctaTo?: string;
   iconKey:
     | 'phone'
+    | 'smartphone'
     | 'megaphone'
     | 'gamepad'
     | 'gift'
@@ -125,83 +135,82 @@ export const HUSTLE_HUB_DOES_ITEMS: string[] = [
 export const CUSTOMER_NEED_CARDS: CustomerNeedCard[] = [
   {
     id: 'need-virtual-numbers',
-    title: 'Virtual numbers',
-    request: 'I need a number for online verification.',
-    description: 'Virtual numbers from supported providers for eligible verification services.',
+    title: 'Virtual Numbers',
+    request: 'I need a number for a verification code.',
+    description: 'Get virtual numbers for supported verification services and apps.',
     badge: 'EVERY PLAN',
+    ctaLabel: 'Explore Virtual Numbers',
+    ctaTo: '/virtual-numbers',
     iconKey: 'phone',
   },
   {
-    id: 'need-social-media',
-    title: 'Social Media Services',
-    request: 'My business page needs more followers.',
-    description:
-      'Grow your social media presence with eligible followers, likes and views for Instagram, TikTok and other supported platforms.',
-    badge: 'PRO',
-    ctaLabel: 'Explore Social Media Services',
-    ctaTargetCategory: 'Social media services',
-    iconKey: 'megaphone',
+    id: 'need-airtime-data',
+    title: 'Airtime & Data',
+    request: 'I need to recharge my phone or buy data.',
+    description: 'Offer mobile airtime and data products to your customers.',
+    badge: 'EVERY PLAN',
+    ctaLabel: 'Explore Airtime & Data',
+    ctaTo: '/airtime-data',
+    iconKey: 'smartphone',
   },
   {
     id: 'need-gaming',
-    title: 'Gaming products',
-    request: 'I want Free Fire diamonds.',
-    description:
-      'Game credits and top-ups for supported games, including Free Fire, PUBG Mobile and Mobile Legends.',
+    title: 'Gaming',
+    request: 'I want gaming credits.',
+    description: 'Digital gaming top-ups for supported games.',
     badge: 'PRO',
+    ctaLabel: 'Explore Gaming',
+    ctaTo: '/gaming',
     iconKey: 'gamepad',
   },
   {
     id: 'need-gift-cards',
-    title: 'Digital gift cards',
-    request: 'I want to buy a gift card.',
-    description:
-      'Digital gift cards for supported platforms, including Steam, PlayStation and Roblox.',
+    title: 'Gift Cards',
+    request: 'I want to buy a digital gift card.',
+    description: 'Digital gift cards for supported brands and platforms.',
     badge: 'PRO',
+    ctaLabel: 'Explore Gift Cards',
+    ctaTo: '/gift-cards',
     iconKey: 'gift',
   },
   {
     id: 'need-usa-esim',
     title: 'USA eSIM',
-    request: 'I need international mobile connectivity.',
-    description: 'USA eSIM products and other supported international connectivity services.',
+    request: 'I need mobile connectivity in the US.',
+    description: 'Explore USA eSIM products and supported connectivity options.',
     badge: 'PRO',
+    ctaLabel: 'Explore USA eSIM',
+    ctaTo: '/usa-esim',
     iconKey: 'plane',
   },
   {
-    id: 'need-digital-subscriptions',
-    title: 'Digital subscriptions',
-    request: 'I want a digital subscription.',
-    description:
-      'Authorised digital subscriptions and eligible products from approved marketplace suppliers.',
-    badge: 'EVERY PLAN',
-    iconKey: 'layers',
-  },
-  {
-    id: 'need-email-services',
-    title: 'Email services',
-    request: 'I need an email service.',
-    description: 'Email services from authorised providers.',
+    id: 'need-email-addresses',
+    title: 'Email Addresses',
+    request: 'I need an email address for registration.',
+    description: 'Email products for supported registration and verification use cases.',
     badge: 'PRO',
     iconKey: 'mail',
   },
   {
-    id: 'need-proxy-services',
-    title: 'Proxy services',
-    request: 'I need international internet connectivity.',
-    description: 'Proxy services from approved providers, with clear acceptable-use policies.',
+    id: 'need-proxies',
+    title: 'Proxies',
+    request: 'I need an internet address from another country.',
+    description: 'Explore proxy services across supported countries.',
     badge: 'PRO',
     iconKey: 'shield',
   },
 ];
 
+const starterIntro = calculateIntroMonthlyPricing('starter');
+const proIntro = calculateIntroMonthlyPricing('pro');
+
 export const LANDING_PLANS = {
   starter: {
     name: 'Starter',
     positioning: 'Everything you need to get started.',
-    pricePlaceholder: 'Pricing TBA — Launch Placeholder',
-    priceNote: 'Final subscription pricing will be confirmed before launch.',
-    ctaLabel: 'Start with Starter Preview',
+    pricePlaceholder: `${formatNairaCurrency(STARTER_MONTHLY_PRICE_NAIRA)}/month`,
+    priceNote: `${INTRO_MONTHLY_DISCOUNT_PERCENT}% off your first month (${starterIntro.formattedFirstMonthTotal}) for eligible new subscribers. Quarterly saves 10%; yearly gives 2 months free.`,
+    ctaLabel: 'Open Starter Store',
     includes: [
       'Personal online store.',
       'Virtual numbers.',
@@ -216,12 +225,11 @@ export const LANDING_PLANS = {
     name: 'Pro',
     badge: 'Full Catalogue + Smart Profit Engine',
     positioning: 'More products. More insights. More opportunities.',
-    pricePlaceholder: 'Pricing TBA — Launch Placeholder',
-    priceNote: 'Final subscription pricing will be confirmed before launch.',
+    pricePlaceholder: `${formatNairaCurrency(PRO_MONTHLY_PRICE_NAIRA)}/month`,
+    priceNote: `${INTRO_MONTHLY_DISCOUNT_PERCENT}% off your first month (${proIntro.formattedFirstMonthTotal}) for eligible new subscribers. Quarterly saves 10%; yearly gives 2 months free.`,
     ctaLabel: 'Open Your Store on Pro',
     includesPrefix: 'Includes everything in Starter, plus:',
     includes: [
-      'Social media services.',
       'Gaming products.',
       'Digital gift cards.',
       'USA eSIM services.',
@@ -300,13 +308,13 @@ export const LANDING_FAQ_ITEMS: LandingFaqItem[] = [
     id: 'faq-starter-vs-pro',
     question: 'What is the difference between Starter and Pro?',
     answer:
-      'Starter gives you everything you need to start—including a personal store, Virtual numbers, and Mobile airtime and data. Pro unlocks expanded categories (Social media services, Gaming products, Digital gift cards, USA eSIM services, Email services, Proxy services), advanced analytics, and the Smart Profit Engine.',
+      'Starter gives you everything you need to start—including a personal store, Virtual numbers, and Mobile airtime and data. Pro unlocks expanded categories (Gaming products, Digital gift cards, USA eSIM services, Email services, Proxy services), advanced analytics, and the Smart Profit Engine. Social media services are currently deferred and unavailable.',
   },
   {
     id: 'faq-customer-orders',
     question: 'How do customer orders work?',
     answer:
-      'Customers visit your dedicated store link, choose a digital product, and submit an order through your storefront. In Milestone 1, storefront checkout and order tracking are shown as interface previews while payment and live supplier fulfilment are planned for later milestones.',
+      'Customers visit your dedicated store link, choose a digital product, and submit an order through your storefront. Storefront checkout and order tracking currently operate in sandbox mode with simulated payments; live payment processing and verified supplier fulfilment are not yet active.',
   },
   {
     id: 'faq-customise-store',

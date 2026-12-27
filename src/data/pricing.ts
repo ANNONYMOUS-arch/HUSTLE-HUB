@@ -108,7 +108,6 @@ export const PLAN_DEFINITIONS: Record<PlanId, PlanDefinition> = {
     monthlyPriceNaira: PRO_MONTHLY_PRICE_NAIRA,
     featuresPrefix: 'Everything in Starter, plus:',
     features: [
-      'Social media services.',
       'Gaming products and top-ups.',
       'Digital gift cards.',
       'USA eSIM services.',

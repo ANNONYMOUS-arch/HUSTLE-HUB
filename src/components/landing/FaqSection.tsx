@@ -20,7 +20,7 @@ export function FaqSection() {
             <p className="text-xs font-bold tracking-wider uppercase text-[#525866]">
               Frequently Asked Questions
             </p>
-            <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[#0D0F12]">
+            <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[#0D0F12] text-balance">
               Practical answers before you open your store
             </h2>
           </div>
@@ -71,12 +71,25 @@ export function FaqSection() {
       {/* 12. FINAL CTA */}
       <section className="py-16 lg:py-20 bg-[#F8F8F6] border-t border-[#E5E5E0]">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="rounded-[24px] bg-[#FDE047] text-[#0D0F12] px-6 py-12 sm:px-12 sm:py-14 flex flex-col md:flex-row items-start md:items-center justify-between gap-8">
-            <div className="max-w-xl space-y-3">
-              <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[#0D0F12] leading-tight">
+          <div className="relative overflow-hidden rounded-[26px] bg-[linear-gradient(135deg,#0D0F12_0%,#30343B_100%)] text-white px-6 py-12 sm:px-12 sm:py-16 flex flex-col md:flex-row items-start md:items-center justify-between gap-8 shadow-[0_24px_56px_-20px_rgba(13,15,18,0.45)]">
+            {/* Subtle yellow ambient glow */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -top-24 -right-24 w-72 h-72 rounded-full bg-[#FDE047]/15 blur-3xl"
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -bottom-24 -left-16 w-60 h-60 rounded-full bg-[#FDE047]/8 blur-3xl"
+            />
+
+            <div className="relative max-w-xl space-y-3">
+              <p className="text-xs font-bold tracking-wider uppercase text-[#FDE047]">
+                Ready to start?
+              </p>
+              <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-white leading-tight text-balance">
                 Your digital store starts here.
               </h2>
-              <p className="text-base text-[#1F2937] leading-relaxed">
+              <p className="text-base text-[#D1D5DB] leading-relaxed">
                 Build your storefront, explore digital products and start creating your own online
                 business.
               </p>
@@ -85,7 +98,7 @@ export function FaqSection() {
             <button
               type="button"
               onClick={() => navigate('/signup')}
-              className="inline-flex items-center justify-center gap-2 rounded-full bg-[#0D0F12] text-white hover:bg-[#232730] px-7 py-4 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D0F12]"
+              className="relative inline-flex items-center justify-center gap-2 rounded-full bg-[#FDE047] text-[#0D0F12] hover:bg-[#FACC15] px-7 py-4 text-sm font-extrabold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#FDE047]"
             >
               <span>Open Your Store</span>
               <ArrowRight className="w-4 h-4" aria-hidden="true" />

@@ -59,7 +59,7 @@ export function SmartProfitShowcase() {
           <span>
             <strong className="text-white">Interface Preview Only:</strong> Sample metrics and
             client-side calculator math are shown below for layout review. AI-generated insights and
-            live pricing recommendations are not operational in Milestone 1.
+            live pricing recommendations are not yet operational.
           </span>
         </div>
 

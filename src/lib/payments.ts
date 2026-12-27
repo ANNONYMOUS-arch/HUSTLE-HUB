@@ -265,6 +265,9 @@ export interface SubscriptionRecord {
   introPromoApplied?: boolean;
   introPromoCode?: string;
   introPromoRedeemed?: boolean;
+  cancelAtPeriodEnd?: boolean;
+  cancelledAt?: string;
+  cancellationReason?: string;
   currency: 'NGN';
   startedAt: string;
   expiresAt: string;
@@ -274,6 +277,7 @@ export interface SubscriptionRecord {
 export interface SubscriptionEntitlements {
   effectiveStatus: SubscriptionStatus;
   planId: PlanId | null;
+  cancelAtPeriodEnd: boolean;
   canAccessStarterCategories: boolean;
   canAccessProCategories: boolean;
   canAccessSmartProfitEngine: boolean;
@@ -288,10 +292,13 @@ export function evaluateSubscriptionEntitlements(
   subscription: Partial<SubscriptionRecord> | null | undefined,
   nowMs = Date.now(),
 ): SubscriptionEntitlements {
+  const cancelAtPeriodEnd = subscription?.cancelAtPeriodEnd === true;
+
   if (!subscription || !subscription.status || subscription.status === 'inactive') {
     return {
       effectiveStatus: 'inactive',
       planId: subscription?.planId ?? null,
+      cancelAtPeriodEnd: false,
       canAccessStarterCategories: false,
       canAccessProCategories: false,
       canAccessSmartProfitEngine: false,
@@ -307,6 +314,7 @@ export function evaluateSubscriptionEntitlements(
     return {
       effectiveStatus: 'pending',
       planId: subscription.planId ?? null,
+      cancelAtPeriodEnd: false,
       canAccessStarterCategories: false,
       canAccessProCategories: false,
       canAccessSmartProfitEngine: false,
@@ -322,6 +330,7 @@ export function evaluateSubscriptionEntitlements(
     return {
       effectiveStatus: 'cancelled',
       planId: subscription.planId ?? null,
+      cancelAtPeriodEnd: true,
       canAccessStarterCategories: false,
       canAccessProCategories: false,
       canAccessSmartProfitEngine: false,
@@ -340,8 +349,9 @@ export function evaluateSubscriptionEntitlements(
 
   if (isExpired) {
     return {
-      effectiveStatus: 'expired',
+      effectiveStatus: cancelAtPeriodEnd ? 'cancelled' : 'expired',
       planId: subscription.planId ?? null,
+      cancelAtPeriodEnd,
       canAccessStarterCategories: false,
       canAccessProCategories: false,
       canAccessSmartProfitEngine: false,
@@ -349,7 +359,9 @@ export function evaluateSubscriptionEntitlements(
       canCreateNewSales: false,
       canReadExistingOrders: true,
       isSandboxOnly: true,
-      reason: 'Subscription expired. New eligible sales are paused; existing orders remain readable.',
+      reason: cancelAtPeriodEnd
+        ? 'Subscription renewal was cancelled and the paid period has ended. Existing orders remain readable.'
+        : 'Subscription expired. New eligible sales are paused; existing orders remain readable.',
     };
   }
 
@@ -357,6 +369,7 @@ export function evaluateSubscriptionEntitlements(
   return {
     effectiveStatus: 'active',
     planId,
+    cancelAtPeriodEnd,
     canAccessStarterCategories: true,
     canAccessProCategories: planId === 'pro',
     canAccessSmartProfitEngine: planId === 'pro',
@@ -364,8 +377,9 @@ export function evaluateSubscriptionEntitlements(
     canCreateNewSales: true,
     canReadExistingOrders: true,
     isSandboxOnly: true,
-    reason:
-      planId === 'pro'
+    reason: cancelAtPeriodEnd
+      ? `Active sandbox ${planId === 'pro' ? 'Pro' : 'Starter'} access continues until the end of the current billing period (renewal cancelled).`
+      : planId === 'pro'
         ? 'Active sandbox Pro entitlements verified.'
         : 'Active sandbox Starter entitlements verified (Starter categories only).',
   };

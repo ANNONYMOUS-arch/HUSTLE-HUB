@@ -8,7 +8,7 @@ import {
   INTRO_MONTHLY_DISCOUNT_PERCENT,
   PLAN_DEFINITIONS,
 } from '../../data/pricing';
-import { useRouter } from '../../lib/RouterContext';
+import { Link, useRouter } from '../../lib/RouterContext';
 
 export function PricingPreviewSection() {
   const { navigate } = useRouter();
@@ -25,23 +25,24 @@ export function PricingPreviewSection() {
   return (
     <section
       id="pricing"
-      className="scroll-mt-20 py-16 lg:py-24 bg-[#F8F8F6] border-y border-[#E5E5E0]"
+      className="scroll-mt-20 py-16 lg:py-24 bg-[linear-gradient(135deg,#FFFBEB_0%,#FEF3C7_100%)] border-y border-[#FDE68A]"
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="max-w-2xl mx-auto text-center space-y-4 mb-10">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-extrabold tracking-wide uppercase">
-            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-[#FDE68A] text-[#0D0F12] text-xs font-extrabold tracking-wide uppercase shadow-2xs">
+            <Sparkles className="w-3.5 h-3.5 text-[#D97706]" aria-hidden="true" />
             <span>New Subscriber Offer: {INTRO_MONTHLY_DISCOUNT_PERCENT}% Off First Month</span>
           </div>
-          <p className="text-xs font-bold tracking-wider uppercase text-[#525866]">
+          <p className="text-xs font-bold tracking-wider uppercase text-[#92400E]">
             Starter vs Pro Pricing
           </p>
-          <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[#0D0F12]">
+          <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[#0D0F12] text-balance">
             Simple, transparent subscription plans
           </h2>
-          <p className="text-base text-[#525866] leading-relaxed">
-            New subscribers automatically get {INTRO_MONTHLY_DISCOUNT_PERCENT}% off their first monthly
-            subscription payment. Choose a billing period below to compare total payable and savings.
+          <p className="text-base text-[#4B5563] leading-relaxed">
+            New subscribers automatically get {INTRO_MONTHLY_DISCOUNT_PERCENT}% off their first
+            monthly subscription payment. Choose a billing period below to compare total payable and
+            savings.
           </p>
         </div>
 
@@ -50,7 +51,7 @@ export function PricingPreviewSection() {
           <div
             role="radiogroup"
             aria-label="Subscription billing period"
-            className="inline-flex flex-wrap items-center justify-center gap-1.5 p-1.5 rounded-2xl sm:rounded-full bg-white border border-[#E5E5E0] shadow-xs"
+            className="inline-flex flex-wrap items-center justify-center gap-1.5 p-1.5 rounded-2xl sm:rounded-full bg-white border border-[#FDE68A] shadow-xs"
           >
             {BILLING_PERIOD_OPTIONS.map((option) => {
               const isSelected = billingPeriod === option.id;
@@ -66,7 +67,7 @@ export function PricingPreviewSection() {
                     'px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2',
                     isSelected
                       ? 'bg-[#0D0F12] text-white shadow-xs'
-                      : 'text-[#525866] hover:text-[#0D0F12] hover:bg-[#F8F8F6]',
+                      : 'text-[#525866] hover:text-[#0D0F12] hover:bg-[#FFFBEB]',
                   ].join(' ')}
                 >
                   <span>{option.label}</span>
@@ -77,7 +78,7 @@ export function PricingPreviewSection() {
                         'inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold tracking-wide uppercase leading-none',
                         isSelected
                           ? 'bg-[#FDE047] text-[#0D0F12]'
-                          : 'bg-[#ECFDF5] text-[#065F46] border border-[#A7F3D0]',
+                          : 'bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]',
                       ].join(' ')}
                     >
                       {INTRO_MONTHLY_DISCOUNT_PERCENT}% OFF
@@ -88,31 +89,33 @@ export function PricingPreviewSection() {
             })}
           </div>
           {isMonthly ? (
-            <div className="inline-flex max-w-full items-start sm:items-center justify-center gap-2 text-xs font-semibold text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] rounded-2xl sm:rounded-full px-4 py-2 sm:py-1.5 text-left sm:text-center">
-              <Tag className="w-3.5 h-3.5 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
+            <div className="inline-flex max-w-full items-start sm:items-center justify-center gap-2 text-xs font-semibold text-[#0D0F12] bg-white/90 border border-[#FDE68A] rounded-2xl sm:rounded-full px-4 py-2 sm:py-1.5 text-left sm:text-center">
+              <Tag className="w-3.5 h-3.5 shrink-0 mt-0.5 sm:mt-0 text-[#D97706]" aria-hidden="true" />
               <span>
-                Intro Offer: {INTRO_MONTHLY_DISCOUNT_PERCENT}% off first monthly payment for eligible new subscribers · Subsequent months renew at normal price
+                Intro Offer: {INTRO_MONTHLY_DISCOUNT_PERCENT}% off first monthly payment for
+                eligible new subscribers · Subsequent months renew at normal price
               </span>
             </div>
           ) : (
-            <p className="text-xs text-[#525866] text-center">
-              Displayed figures show the actual total payable for the selected duration (pricing preview only).
+            <p className="text-xs text-[#4B5563] text-center">
+              Displayed figures show the actual total payable for the selected duration (pricing
+              preview only).
             </p>
           )}
         </div>
 
         <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-6 items-stretch">
-          {/* STARTER CARD */}
+          {/* STARTER CARD — Crisp White */}
           <div
             className={[
-              'relative rounded-[20px] bg-white p-8 flex flex-col justify-between shadow-[0_2px_10px_rgba(13,15,18,0.03)] transition-colors',
-              isMonthly ? 'border-2 border-[#10B981]/50' : 'border border-[#E5E5E0]',
+              'relative rounded-[24px] bg-white p-8 flex flex-col justify-between shadow-[0_8px_24px_-12px_rgba(13,15,18,0.08)] transition-colors',
+              isMonthly ? 'border-2 border-[#E5E5E0]' : 'border border-[#E5E5E0]',
             ].join(' ')}
           >
             {isMonthly && (
               <div
                 data-testid="starter-intro-promo-badge"
-                className="absolute -top-3.5 left-6 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#059669] text-white text-[11px] font-extrabold tracking-wide uppercase shadow-sm"
+                className="absolute -top-3.5 left-6 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0D0F12] text-[#FDE047] text-[11px] font-extrabold tracking-wide uppercase shadow-sm"
               >
                 <Tag className="w-3 h-3" aria-hidden="true" />
                 <span>{INTRO_MONTHLY_DISCOUNT_PERCENT}% OFF · 1st Month</span>
@@ -123,12 +126,12 @@ export function PricingPreviewSection() {
                 <h3 className="font-heading text-2xl font-extrabold text-[#0D0F12]">
                   {starterPlan.name}
                 </h3>
-                <span className="px-3 py-1 rounded-full bg-[#F8F8F6] text-xs font-semibold text-[#525866]">
+                <span className="px-3 py-1 rounded-full bg-[#F8F8F6] border border-[#E5E5E0] text-xs font-semibold text-[#525866]">
                   Essential Plan
                 </span>
               </div>
 
-              <p className="text-sm font-medium text-[#0D0F12] mt-2">{starterPlan.positioning}</p>
+              <p className="text-sm font-medium text-[#374151] mt-2">{starterPlan.positioning}</p>
 
               <div className="mt-6 pb-6 border-b border-[#E5E5E0] space-y-2">
                 {isMonthly ? (
@@ -140,9 +143,7 @@ export function PricingPreviewSection() {
                       >
                         {starterIntro.formattedFirstMonthTotal}
                       </p>
-                      <span className="text-sm font-medium text-[#525866]">
-                        first month
-                      </span>
+                      <span className="text-sm font-medium text-[#525866]">first month</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="px-2.5 py-0.5 rounded-full bg-[#FEF08A] text-[#0D0F12] font-bold">
@@ -191,7 +192,9 @@ export function PricingPreviewSection() {
               <ul className="mt-6 space-y-3">
                 {starterPlan.features.map((item) => (
                   <li key={item} className="flex items-start gap-2.5 text-sm text-[#0D0F12]">
-                    <Check className="w-4 h-4 text-[#0D0F12] shrink-0 mt-0.5" aria-hidden="true" />
+                    <span className="w-4 h-4 rounded-full bg-[#F8F8F6] border border-[#E5E5E0] text-[#0D0F12] flex items-center justify-center shrink-0 mt-0.5">
+                      <Check className="w-3 h-3" aria-hidden="true" />
+                    </span>
                     <span>{item}</span>
                   </li>
                 ))}
@@ -202,20 +205,15 @@ export function PricingPreviewSection() {
               <button
                 type="button"
                 onClick={() => navigate(`/signup?plan=starter&billing=${billingPeriod}`)}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-[#0D0F12] bg-white text-[#0D0F12] hover:bg-[#F8F8F6] px-6 py-3.5 text-sm font-semibold transition-colors cursor-pointer"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0D0F12] text-white hover:bg-[#232730] px-6 py-3.5 text-sm font-semibold transition-colors cursor-pointer"
               >
                 <span>{starterPlan.ctaLabel}</span>
               </button>
             </div>
           </div>
 
-          {/* PRO CARD — Premium Visual Distinction */}
-          <div
-            className={[
-              'relative rounded-[20px] bg-[#0D0F12] text-white border-2 p-8 flex flex-col justify-between shadow-[0_18px_40px_-14px_rgba(13,15,18,0.35)] transition-colors',
-              isMonthly ? 'border-[#FDE047]' : 'border-[#0D0F12]',
-            ].join(' ')}
-          >
+          {/* PRO CARD — Crisp White with Elevated Signature Yellow Accent */}
+          <div className="relative rounded-[24px] bg-white border-2 border-[#FDE047] p-8 flex flex-col justify-between shadow-[0_18px_40px_-16px_rgba(13,15,18,0.16)] transition-colors">
             {isMonthly && (
               <div
                 data-testid="pro-intro-promo-badge"
@@ -227,7 +225,7 @@ export function PricingPreviewSection() {
             )}
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-heading text-2xl font-extrabold text-white">
+                <h3 className="font-heading text-2xl font-extrabold text-[#0D0F12]">
                   {proPlan.name}
                 </h3>
                 {proPlan.badgeText && (
@@ -237,31 +235,29 @@ export function PricingPreviewSection() {
                 )}
               </div>
 
-              <p className="text-sm font-medium text-[#E5E7EB] mt-2">{proPlan.positioning}</p>
+              <p className="text-sm font-medium text-[#374151] mt-2">{proPlan.positioning}</p>
 
-              <div className="mt-6 pb-6 border-b border-white/15 space-y-2">
+              <div className="mt-6 pb-6 border-b border-[#E5E5E0] space-y-2">
                 {isMonthly ? (
                   <>
                     <div className="flex flex-wrap items-baseline gap-2.5">
                       <p
                         data-testid="pro-price-total"
-                        className="font-heading text-4xl font-extrabold text-[#FDE047] tabular-nums"
+                        className="font-heading text-4xl font-extrabold text-[#0D0F12] tabular-nums"
                       >
                         {proIntro.formattedFirstMonthTotal}
                       </p>
-                      <span className="text-sm font-medium text-[#D1D5DB]">
-                        first month
-                      </span>
+                      <span className="text-sm font-medium text-[#525866]">first month</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className="px-2.5 py-0.5 rounded-full bg-[#FDE047] text-[#0D0F12] font-bold">
                         {proIntro.savingsBadge}
                       </span>
-                      <span className="text-[#A1A7B3] line-through tabular-nums">
+                      <span className="text-[#525866] line-through tabular-nums">
                         {proIntro.formattedRegularMonthly}
                       </span>
                     </div>
-                    <p data-testid="pro-renewal-price" className="text-xs text-[#D1D5DB]">
+                    <p data-testid="pro-renewal-price" className="text-xs text-[#525866]">
                       {proIntro.renewalNote} after the first month (new subscribers only)
                     </p>
                   </>
@@ -270,11 +266,11 @@ export function PricingPreviewSection() {
                     <div className="flex flex-wrap items-baseline gap-2.5">
                       <p
                         data-testid="pro-price-total"
-                        className="font-heading text-4xl font-extrabold text-[#FDE047] tabular-nums"
+                        className="font-heading text-4xl font-extrabold text-[#0D0F12] tabular-nums"
                       >
                         {proPricing.formattedTotal}
                       </p>
-                      <span className="text-sm font-medium text-[#D1D5DB]">
+                      <span className="text-sm font-medium text-[#525866]">
                         for {proPricing.durationLabel}
                       </span>
                     </div>
@@ -284,12 +280,12 @@ export function PricingPreviewSection() {
                         <span className="px-2.5 py-0.5 rounded-full bg-[#FDE047] text-[#0D0F12] font-bold">
                           {proPricing.savingsNote}
                         </span>
-                        <span className="text-[#A1A7B3] line-through tabular-nums">
+                        <span className="text-[#525866] line-through tabular-nums">
                           {proPricing.formattedRegularTotal}
                         </span>
                       </div>
                     ) : (
-                      <p className="text-xs text-[#A1A7B3]">
+                      <p className="text-xs text-[#525866]">
                         Total payable per 1 Month billing cycle
                       </p>
                     )}
@@ -298,14 +294,14 @@ export function PricingPreviewSection() {
               </div>
 
               {proPlan.featuresPrefix && (
-                <p className="text-xs font-bold uppercase tracking-wider text-[#FDE047] mt-6 mb-3">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#92400E] mt-6 mb-3">
                   {proPlan.featuresPrefix}
                 </p>
               )}
 
               <ul className="space-y-3">
                 {proPlan.features.map((item) => (
-                  <li key={item} className="flex items-start gap-2.5 text-sm text-white">
+                  <li key={item} className="flex items-start gap-2.5 text-sm text-[#0D0F12]">
                     <span className="w-4 h-4 rounded-full bg-[#FDE047] text-[#0D0F12] flex items-center justify-center shrink-0 mt-0.5">
                       <Check className="w-3 h-3" aria-hidden="true" />
                     </span>
@@ -319,13 +315,23 @@ export function PricingPreviewSection() {
               <button
                 type="button"
                 onClick={() => navigate(`/signup?plan=pro&billing=${billingPeriod}`)}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#FDE047] text-[#0D0F12] hover:bg-[#FACC15] px-6 py-3.5 text-sm font-bold transition-colors cursor-pointer"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#0D0F12] text-white hover:bg-[#232730] px-6 py-3.5 text-sm font-bold transition-colors cursor-pointer"
               >
                 <span>{proPlan.ctaLabel}</span>
-                <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                <ArrowRight className="w-4 h-4 text-[#FDE047]" aria-hidden="true" />
               </button>
             </div>
           </div>
+        </div>
+
+        <div className="mt-10 text-center">
+          <Link
+            to="/pricing"
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#0D0F12] hover:text-[#525866] underline underline-offset-4 transition-colors"
+          >
+            <span>Compare full plans, 2.5% platform fee &amp; billing FAQ</span>
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </Link>
         </div>
       </div>
     </section>

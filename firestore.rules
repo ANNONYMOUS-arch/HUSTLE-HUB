@@ -400,6 +400,9 @@ service cloud.firestore {
           'introPromoApplied',
           'introPromoCode',
           'introPromoRedeemed',
+          'cancelAtPeriodEnd',
+          'cancelledAt',
+          'cancellationReason',
           'currency',
           'startedAt',
           'expiresAt',
@@ -422,6 +425,9 @@ service cloud.firestore {
         && (!('introPromoApplied' in data) || data.introPromoApplied is bool)
         && (!('introPromoCode' in data) || (data.introPromoCode is string && data.introPromoCode.size() <= 40))
         && (!('introPromoRedeemed' in data) || data.introPromoRedeemed is bool)
+        && (!('cancelAtPeriodEnd' in data) || data.cancelAtPeriodEnd is bool)
+        && (!('cancelledAt' in data) || (data.cancelledAt is string && data.cancelledAt.size() <= 64))
+        && (!('cancellationReason' in data) || (data.cancellationReason is string && data.cancellationReason.size() <= 280))
         && (
           !('introPromoApplied' in data)
           || data.introPromoApplied == false
@@ -529,6 +535,54 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
+    function isValidPolicyAcceptance(data, acceptanceId) {
+      return data.keys().hasAll([
+          'acceptanceId',
+          'uid',
+          'termsVersion',
+          'privacyPolicyVersion',
+          'explicitAcceptance',
+          'source',
+          'acceptedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'acceptanceId',
+          'uid',
+          'termsVersion',
+          'privacyPolicyVersion',
+          'explicitAcceptance',
+          'source',
+          'acceptedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(acceptanceId)
+        && data.acceptanceId == acceptanceId
+        && isValidId(data.uid)
+        && data.termsVersion is string && data.termsVersion.size() >= 2 && data.termsVersion.size() <= 64
+        && data.privacyPolicyVersion is string && data.privacyPolicyVersion.size() >= 2 && data.privacyPolicyVersion.size() <= 64
+        && data.explicitAcceptance == true
+        && data.source in ['signup_email', 'signup_google', 'policy_reaccept']
+        && data.acceptedAt is string && data.acceptedAt.size() >= 1 && data.acceptedAt.size() <= 64
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    match /policyAcceptances/{acceptanceId} {
+      allow get: if isValidId(acceptanceId) && (
+        isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidPolicyAcceptance(incoming(), acceptanceId)
+        && incoming().uid == request.auth.uid;
+
+      allow update, delete: if false;
+    }
+
     match /subscriptionPayments/{paymentRef} {
       allow get: if isValidId(paymentRef) && (
         (isVerified() && resource.data.uid == request.auth.uid) || isAdmin()
@@ -553,6 +607,12 @@ service cloud.firestore {
         && incoming().billingPeriod == existing().billingPeriod
         && incoming().amountKobo == existing().amountKobo
         && incoming().currency == existing().currency
+        && incoming().get('introPromoApplied', false) == existing().get('introPromoApplied', false)
+        && incoming().get('introPromoCode', '') == existing().get('introPromoCode', '')
+        && incoming().get('originalAmountKobo', incoming().amountKobo) == existing().get('originalAmountKobo', existing().amountKobo)
+        && incoming().get('discountAmountKobo', 0) == existing().get('discountAmountKobo', 0)
+        && incoming().get('renewalAmountKobo', incoming().amountKobo) == existing().get('renewalAmountKobo', existing().amountKobo)
+        && incoming().get('expiresAt', '') == existing().get('expiresAt', '')
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
@@ -562,7 +622,11 @@ service cloud.firestore {
             && existing().status == 'pending'
             && incoming().status in ['successful', 'failed', 'expired']
             && incoming().serverVerified == true
-            && incoming().serverProof.size() == 64
+            && incoming().serverProof is string
+            && incoming().serverProof.matches('^[a-f0-9]{64}$')
+            && incoming().verifiedAt is string
+            && incoming().verifiedAt.size() >= 10
+            && incoming().verifiedAt.size() <= 64
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'status',
               'serverVerified',
@@ -577,7 +641,9 @@ service cloud.firestore {
     }
 
     match /promoRedemptions/{redemptionKey} {
-      allow get: if isValidId(redemptionKey) && isVerified();
+      allow get: if isValidId(redemptionKey) && (
+        isAdmin() || (isVerified() && (resource == null || resource.data.uid == request.auth.uid))
+      );
       allow list: if isAdmin() || (isVerified() && resource.data.uid == request.auth.uid);
 
       allow create: if isVerified()
@@ -781,7 +847,6 @@ service cloud.firestore {
         && data.category in [
           'Virtual numbers',
           'Mobile airtime and data',
-          'Social media services',
           'Gaming products',
           'Digital gift cards',
           'USA eSIM services',
@@ -848,9 +913,44 @@ service cloud.firestore {
         && incoming().actorUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/auditLogs/$(logId))
         && (
           isAdmin()
-          || !incoming().action.matches('^(admin|platform|system|ledger_admin)_.*')
+          || (
+            !incoming().action.matches('^(admin|platform|system|ledger_admin)_.*')
+            && incoming().action in [
+              'subscription_cancelled',
+              'subscription_payment_initiated',
+              'subscription_payment_successful',
+              'subscription_payment_failed',
+              'subscription_payment_expired',
+              'supplier_registered_pending_review',
+              'product_submitted_for_review',
+              'order_created_pending_payment',
+              'order_payment_paid',
+              'order_payment_failed',
+              'order_payment_expired',
+              'order_payment_pending',
+              'order_status_paid',
+              'order_status_processing',
+              'order_status_fulfilled',
+              'order_status_completed',
+              'order_status_failed',
+              'order_status_cancelled',
+              'order_status_refund_pending',
+              'order_status_refunded',
+              'virtual_number_reservation_cancelled',
+              'refund_requested',
+              'payout_bank_account_added',
+              'payout_bank_account_default_changed',
+              'withdrawal_pin_configured',
+              'withdrawal_pin_rotated',
+              'withdrawal_requested_sandbox',
+              'withdrawal_cancelled_sandbox',
+              'customer_record_updated',
+              'customer_anonymized'
+            ]
+          )
         );
 
       allow update, delete: if false;
@@ -1324,6 +1424,65 @@ service cloud.firestore {
     // M6 — IMMUTABLE DOUBLE-ENTRY LEDGER TRANSACTIONS
     // =====================================================================
 
+    function isValidLedgerEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['accountCode', 'direction', 'amountKobo', 'memo'])
+        && entry.keys().hasOnly(['accountCode', 'direction', 'amountKobo', 'memo'])
+        && entry.accountCode in [
+          'customer_clearing',
+          'supplier_payable',
+          'platform_fee_revenue',
+          'payment_processing_fee',
+          'reseller_pending_earnings',
+          'reseller_available_balance',
+          'reseller_withdrawal_reserved',
+          'reseller_payout_settled',
+          'refund_contra_revenue',
+          'ledger_adjustment_pool'
+        ]
+        && entry.direction in ['debit', 'credit']
+        && entry.amountKobo is int && entry.amountKobo > 0
+        && entry.memo is string && entry.memo.size() <= 160;
+    }
+
+    function isValidLedgerEntryAt(entries, idx) {
+      return idx >= entries.size() || isValidLedgerEntry(entries[idx]);
+    }
+
+    function ledgerEntryDebitAt(entries, idx) {
+      return (idx < entries.size() && entries[idx].direction == 'debit') ? entries[idx].amountKobo : 0;
+    }
+
+    function ledgerEntryCreditAt(entries, idx) {
+      return (idx < entries.size() && entries[idx].direction == 'credit') ? entries[idx].amountKobo : 0;
+    }
+
+    function sumLedgerDebits(entries) {
+      return ledgerEntryDebitAt(entries, 0)
+        + ledgerEntryDebitAt(entries, 1)
+        + ledgerEntryDebitAt(entries, 2)
+        + ledgerEntryDebitAt(entries, 3)
+        + ledgerEntryDebitAt(entries, 4)
+        + ledgerEntryDebitAt(entries, 5)
+        + ledgerEntryDebitAt(entries, 6)
+        + ledgerEntryDebitAt(entries, 7)
+        + ledgerEntryDebitAt(entries, 8)
+        + ledgerEntryDebitAt(entries, 9);
+    }
+
+    function sumLedgerCredits(entries) {
+      return ledgerEntryCreditAt(entries, 0)
+        + ledgerEntryCreditAt(entries, 1)
+        + ledgerEntryCreditAt(entries, 2)
+        + ledgerEntryCreditAt(entries, 3)
+        + ledgerEntryCreditAt(entries, 4)
+        + ledgerEntryCreditAt(entries, 5)
+        + ledgerEntryCreditAt(entries, 6)
+        + ledgerEntryCreditAt(entries, 7)
+        + ledgerEntryCreditAt(entries, 8)
+        + ledgerEntryCreditAt(entries, 9);
+    }
+
     function isValidLedgerTransaction(data, txId) {
       return data.keys().hasAll([
           'transactionId',
@@ -1395,10 +1554,21 @@ service cloud.firestore {
         && data.environment == 'sandbox'
         && data.posted == true
         && data.immutable == true
-        && data.totalDebitKobo is int && data.totalDebitKobo >= 0
+        && data.totalDebitKobo is int && data.totalDebitKobo > 0
         && data.totalCreditKobo is int && data.totalCreditKobo == data.totalDebitKobo
         && data.entries is list && data.entries.size() >= 2 && data.entries.size() <= 10
-        && data.entries[0] is map
+        && isValidLedgerEntryAt(data.entries, 0)
+        && isValidLedgerEntryAt(data.entries, 1)
+        && isValidLedgerEntryAt(data.entries, 2)
+        && isValidLedgerEntryAt(data.entries, 3)
+        && isValidLedgerEntryAt(data.entries, 4)
+        && isValidLedgerEntryAt(data.entries, 5)
+        && isValidLedgerEntryAt(data.entries, 6)
+        && isValidLedgerEntryAt(data.entries, 7)
+        && isValidLedgerEntryAt(data.entries, 8)
+        && isValidLedgerEntryAt(data.entries, 9)
+        && sumLedgerDebits(data.entries) == data.totalDebitKobo
+        && sumLedgerCredits(data.entries) == data.totalCreditKobo
         && data.monthKey is string && data.monthKey.size() == 7
         && data.occurredAt is string && data.occurredAt.size() >= 10 && data.occurredAt.size() <= 64
         && data.createdAt is timestamp
@@ -1420,12 +1590,51 @@ service cloud.firestore {
         && !exists(/databases/$(database)/documents/ledgerTransactions/$(txId))
         && (
           isAdmin()
-          || incoming().resellerId == request.auth.uid
           || (
             incoming().category == 'customer_payment'
             && isValidId(incoming().orderId)
-            && exists(/databases/$(database)/documents/orders/$(incoming().orderId))
-            && get(/databases/$(database)/documents/orders/$(incoming().orderId)).data.customerUid == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.resellerId == incoming().resellerId
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.paymentStatus in ['paid', 'refunded']
+            && (
+              getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.customerUid == request.auth.uid
+              || incoming().resellerId == request.auth.uid
+            )
+          )
+          || (
+            incoming().resellerId == request.auth.uid
+            && incoming().category == 'settlement_release'
+            && isValidId(incoming().orderId)
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.resellerId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.orderStatus == 'completed'
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.paymentStatus == 'paid'
+          )
+          || (
+            incoming().resellerId == request.auth.uid
+            && incoming().category == 'refund_reversal'
+            && isValidId(incoming().orderId)
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.resellerId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.orderStatus == 'refunded'
+          )
+          || (
+            incoming().resellerId == request.auth.uid
+            && incoming().category == 'withdrawal_reservation'
+            && isValidId(incoming().withdrawalId)
+            && existsAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId))
+            && getAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId)).data.resellerId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId)).data.grossAmountKobo == incoming().totalDebitKobo
+            && getAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId)).data.status in ['requested', 'pending_review']
+          )
+          || (
+            incoming().resellerId == request.auth.uid
+            && incoming().category == 'withdrawal_release'
+            && isValidId(incoming().withdrawalId)
+            && existsAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId))
+            && getAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId)).data.resellerId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId)).data.grossAmountKobo == incoming().totalDebitKobo
+            && getAfter(/databases/$(database)/documents/withdrawals/$(incoming().withdrawalId)).data.status in ['cancelled', 'rejected', 'failed']
           )
         );
 
@@ -1550,7 +1759,8 @@ service cloud.firestore {
         ])
         && isValidId(uid)
         && data.uid == uid
-        && data.pinHash is string && data.pinHash.size() >= 32 && data.pinHash.size() <= 256
+        && data.pinHash is string
+        && data.pinHash.matches('^scrypt\\$[a-f0-9]{32}\\$[a-f0-9]{128}$')
         && data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 20
         && data.lockedUntil is string && data.lockedUntil.size() <= 64
         && data.pinUpdatedAt is string && data.pinUpdatedAt.size() >= 10 && data.pinUpdatedAt.size() <= 64
@@ -1560,25 +1770,74 @@ service cloud.firestore {
     }
 
     match /withdrawalSecurity/{uid} {
-      allow get: if isValidId(uid) && ((isVerified() && isOwner(uid)) || isAdmin());
-      allow list: if isAdmin();
+      // Never expose raw scrypt PIN hashes to admins or other users.
+      allow get: if isValidId(uid) && isVerified() && isOwner(uid);
+      allow list: if false;
 
       allow create: if isVerified()
         && isValidId(uid)
         && isOwner(uid)
         && isValidWithdrawalSecurity(incoming(), uid)
         && incoming().failedAttempts == 0
+        && incoming().lockedUntil == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && !exists(/databases/$(database)/documents/withdrawalSecurity/$(uid));
 
       allow update: if isVerified()
         && isValidId(uid)
+        && isOwner(uid)
         && isValidWithdrawalSecurity(incoming(), uid)
         && incoming().uid == existing().uid
+        && incoming().environment == existing().environment
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isAdmin() || isOwner(uid));
+        && (
+          // Legitimate PIN rotation through backend (must not bypass an active lockout)
+          (
+            existing().lockedUntil == ''
+            && incoming().pinHash != existing().pinHash
+            && incoming().pinUpdatedAt != existing().pinUpdatedAt
+            && incoming().failedAttempts == 0
+            && incoming().lockedUntil == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pinHash',
+              'failedAttempts',
+              'lockedUntil',
+              'pinUpdatedAt',
+              'updatedAt'
+            ])
+          )
+          // Incremental failed PIN attempt counter (cannot decrease attempts or clear lockout)
+          || (
+            incoming().pinHash == existing().pinHash
+            && incoming().pinUpdatedAt == existing().pinUpdatedAt
+            && incoming().failedAttempts == existing().failedAttempts + 1
+            && (
+              (incoming().failedAttempts < 5 && incoming().lockedUntil == existing().lockedUntil)
+              || (incoming().failedAttempts >= 5 && incoming().lockedUntil.size() >= 10)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'failedAttempts',
+              'lockedUntil',
+              'updatedAt'
+            ])
+          )
+          // Reset failedAttempts only when not locked (e.g., after verified PIN match)
+          || (
+            existing().lockedUntil == ''
+            && existing().failedAttempts < 5
+            && incoming().pinHash == existing().pinHash
+            && incoming().pinUpdatedAt == existing().pinUpdatedAt
+            && incoming().failedAttempts == 0
+            && incoming().lockedUntil == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'failedAttempts',
+              'lockedUntil',
+              'updatedAt'
+            ])
+          )
+        );
 
       allow delete: if false;
     }
@@ -2022,7 +2281,9 @@ service cloud.firestore {
     }
 
     match /referralConfigs/{resellerId} {
-      allow get: if isValidId(resellerId) && (isAdmin() || isVerified());
+      allow get: if isValidId(resellerId) && (
+        isAdmin() || (isVerified() && (isOwner(resellerId) || resource.data.enabled == true))
+      );
       allow list: if isAdmin() || (isVerified() && resource.data.resellerId == request.auth.uid);
 
       allow create: if isVerified()
@@ -2057,8 +2318,18 @@ service cloud.firestore {
     }
 
     match /referralCodes/{code} {
-      allow get: if isValidId(code) && isVerified();
-      allow list: if isAdmin() || (isVerified() && resource.data.resellerId == request.auth.uid);
+      allow get: if isValidId(code) && (
+        isAdmin()
+        || (isVerified() && (
+          resource.data.resellerId == request.auth.uid
+          || resource.data.referrerUid == request.auth.uid
+          || resource.data.active == true
+        ))
+      );
+      allow list: if isAdmin() || (isVerified() && (
+        resource.data.resellerId == request.auth.uid
+        || resource.data.referrerUid == request.auth.uid
+      ));
 
       allow create: if isVerified()
         && isValidId(code)

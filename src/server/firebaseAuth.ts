@@ -54,6 +54,43 @@ export function loadFirebaseAppletConfig(): FirebaseAppletConfig | null {
   }
 }
 
+export interface FirebaseDecodedTokenLike {
+  uid: string;
+  email?: string;
+  email_verified?: boolean;
+  name?: string;
+}
+
+export function createTokenVerifierFromFn(
+  verifyIdTokenFn: (idToken: string, checkRevoked?: boolean) => Promise<FirebaseDecodedTokenLike>,
+): VerifyTokenFn {
+  return async (idToken: string): Promise<VerifiedFirebaseCaller> => {
+    try {
+      const decoded = await verifyIdTokenFn(idToken, true);
+      return {
+        uid: decoded.uid,
+        email: typeof decoded.email === 'string' ? decoded.email : '',
+        emailVerified: decoded.email_verified === true,
+        name: typeof decoded.name === 'string' ? decoded.name : '',
+        idToken,
+      };
+    } catch (err) {
+      const errCode =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      if (errCode === 'auth/id-token-revoked' || errCode === 'auth/user-disabled') {
+        throw new ApiHttpError(
+          401,
+          'AUTH_TOKEN_REVOKED',
+          'Your session token has been revoked. Please sign in again.',
+        );
+      }
+      throw err;
+    }
+  };
+}
+
 export function createDefaultTokenVerifier(): VerifyTokenFn {
   return async (idToken: string): Promise<VerifiedFirebaseCaller> => {
     const config = loadFirebaseAppletConfig();
@@ -71,14 +108,10 @@ export function createDefaultTokenVerifier(): VerifyTokenFn {
           projectId: config.projectId,
         });
 
-    const decoded = await getAuth(app).verifyIdToken(idToken);
-    return {
-      uid: decoded.uid,
-      email: typeof decoded.email === 'string' ? decoded.email : '',
-      emailVerified: decoded.email_verified === true,
-      name: typeof decoded.name === 'string' ? decoded.name : '',
-      idToken,
-    };
+    const verifier = createTokenVerifierFromFn((token, checkRevoked) =>
+      getAuth(app).verifyIdToken(token, checkRevoked),
+    );
+    return verifier(idToken);
   };
 }
 

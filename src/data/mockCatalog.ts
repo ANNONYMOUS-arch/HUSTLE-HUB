@@ -1,3 +1,11 @@
+import {
+  INTRO_MONTHLY_DISCOUNT_PERCENT,
+  PRO_MONTHLY_PRICE_NAIRA,
+  STARTER_MONTHLY_PRICE_NAIRA,
+  calculateIntroMonthlyPricing,
+  formatNairaCurrency,
+} from './pricing.ts';
+
 export type AccessTier = 'Starter & Pro' | 'Pro Only';
 
 export interface DigitalCategory {
@@ -169,12 +177,12 @@ export const STARTER_PRO_CATEGORIES: DigitalCategory[] = [
 export const PRO_ONLY_CATEGORIES: DigitalCategory[] = [
   {
     id: 'social-media-services',
-    code: 'Creator & Brand',
+    code: 'Deferred',
     name: 'Social media services',
     accessTier: 'Pro Only',
     summary:
-      'Authorised social media management tools, content scheduling seats, and legitimate digital brand growth packages.',
-    examples: 'Scheduling Tools · Brand Kits · Campaign Assets',
+      'Deferred and currently unavailable pending owner approval and compliant supplier verification.',
+    examples: 'Deferred — Not Currently Available',
   },
   {
     id: 'gaming-products',
@@ -329,15 +337,15 @@ export const PROFIT_MODEL_BREAKDOWN = [
   },
   {
     step: '03',
-    label: 'Estimated Platform Fee (5%)',
-    amount: '-$1.20',
-    detail: 'Illustrative fee modeled transparently prior to checkout.',
+    label: 'Platform Fee (2.5%)',
+    amount: '-$0.60',
+    detail: 'Current 2.5% HUSTLE HUB platform fee modeled before checkout. Payment gateway fees are estimated separately.',
   },
   {
     step: '04',
     label: 'Estimated Reseller Profit',
-    amount: '+$6.80',
-    detail: 'Net unit margin retained per completed order (28.3% margin).',
+    amount: '+$7.40',
+    detail: 'Illustrative margin before payment gateway processing fees (30.8% margin).',
   },
 ];
 
@@ -375,13 +383,16 @@ export const STOREFRONT_PREVIEW_ITEMS: Array<{
   },
 ];
 
+const starterCatalogIntro = calculateIntroMonthlyPricing('starter');
+const proCatalogIntro = calculateIntroMonthlyPricing('pro');
+
 export const SUBSCRIPTION_PLANS_PREVIEW: SubscriptionPlanPreview[] = [
   {
     id: 'starter',
     name: 'Starter',
     positioning: 'Essential products and tools for starting a digital reselling business.',
-    pricePlaceholder: 'Placeholder Pricing',
-    priceNote: 'Final subscription pricing to be confirmed before launch',
+    pricePlaceholder: `${formatNairaCurrency(STARTER_MONTHLY_PRICE_NAIRA)}/month`,
+    priceNote: `${INTRO_MONTHLY_DISCOUNT_PERCENT}% off first month (${starterCatalogIntro.formattedFirstMonthTotal}) for eligible new subscribers · Save 10% quarterly · 2 months free yearly`,
     summary:
       'Designed for new resellers launching a focused storefront with core telecom and airtime essentials.',
     entitlements: [
@@ -396,13 +407,13 @@ export const SUBSCRIPTION_PLANS_PREVIEW: SubscriptionPlanPreview[] = [
     id: 'pro',
     name: 'Pro',
     positioning: 'Expanded product access, advanced business tools and the Smart Profit Engine.',
-    pricePlaceholder: 'Placeholder Pricing',
-    priceNote: 'Final subscription pricing to be confirmed before launch',
+    pricePlaceholder: `${formatNairaCurrency(PRO_MONTHLY_PRICE_NAIRA)}/month`,
+    priceNote: `${INTRO_MONTHLY_DISCOUNT_PERCENT}% off first month (${proCatalogIntro.formattedFirstMonthTotal}) for eligible new subscribers · Save 10% quarterly · 2 months free yearly`,
     summary:
-      'Full platform access unlocking six Pro-exclusive product verticals, advanced analytics, and the Smart Profit Engine.',
+      'Expanded platform access unlocking five Pro-exclusive product verticals, advanced analytics, and the Smart Profit Engine. Social media services remain deferred.',
     entitlements: [
       'Everything in Starter (Virtual numbers, Mobile airtime & data)',
-      'Pro-only catalog: Social media services, Gaming products, Digital gift cards',
+      'Pro-only catalog: Gaming products, Digital gift cards',
       'Pro-only catalog: USA eSIM services, Email addresses, Proxy services',
       'Smart Profit Engine (calculator, pricing, profitability & trend tools)',
       'Advanced business insights & multi-category storefront tools',
@@ -425,10 +436,10 @@ export const PLAN_COMPARISON_MATRIX: PlanComparisonRow[] = [
     pro: 'Included',
   },
   {
-    feature: 'Social media services',
+    feature: 'Social media services (deferred)',
     categoryGroup: 'Catalog Access',
-    starter: 'Not included',
-    pro: 'Pro Only',
+    starter: 'Unavailable',
+    pro: 'Deferred / Unavailable',
   },
   {
     feature: 'Gaming products',
@@ -479,7 +490,7 @@ export const FAQ_ITEMS: FaqItem[] = [
     id: 'faq-1',
     question: 'Which product categories are available on Starter vs. Pro?',
     answer:
-      'Starter includes Virtual numbers and Mobile airtime and data—giving new entrepreneurs essential products to begin reselling. Pro unlocks those core categories plus Social media services, Gaming products, Digital gift cards, USA eSIM services, Email addresses, and Proxy services.',
+      'Starter includes Virtual numbers and Mobile airtime and data—giving new entrepreneurs essential products to begin reselling. Pro unlocks those core categories plus Gaming products, Digital gift cards, USA eSIM services, Email addresses, and Proxy services. Social media services are currently deferred and unavailable.',
   },
   {
     id: 'faq-2',
@@ -489,15 +500,15 @@ export const FAQ_ITEMS: FaqItem[] = [
   },
   {
     id: 'faq-3',
-    question: 'Why do Starter and Pro show placeholder pricing right now?',
+    question: 'How are Starter and Pro subscriptions priced?',
     answer:
-      'Milestone 1 establishes the HUSTLE HUB architecture, design system, and confirmed product access structure. Final subscription prices and billing connections will be introduced in a later milestone.',
+      'Starter is ₦5,000 per month and Pro is ₦18,000 per month. Eligible new subscribers receive 15% off their first monthly payment only (₦4,250 Starter or ₦15,300 Pro), quarterly billing saves 10%, and yearly billing provides two months free.',
   },
   {
     id: 'faq-4',
-    question: 'Are real AI insights, payments, or supplier fulfillments active in Milestone 1?',
+    question: 'Are live payments, AI insights, or live supplier fulfilments active yet?',
     answer:
-      'No. All dashboard metrics, charts, catalog items, and Smart Profit Engine outputs in Milestone 1 are illustrative demonstration previews only.',
+      'No. HUSTLE HUB currently runs in sandbox mode with simulated payments, demonstration metrics, and illustrative supplier listings while live payment settlement and verified supplier integrations are pending.',
   },
 ];
 

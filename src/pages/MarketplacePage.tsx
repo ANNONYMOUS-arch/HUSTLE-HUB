@@ -98,7 +98,7 @@ export function MarketplacePage() {
   const [selectedTier, setSelectedTier] = useState<TierFilter>('All');
   const [selectedCategory, setSelectedCategory] = useState(() => {
     const rawCat = new URLSearchParams(search).get('category')?.trim();
-    if (!rawCat) return 'All';
+    if (!rawCat || rawCat.toLowerCase() === 'social media services') return 'All';
     const matched = ALL_DIGITAL_CATEGORIES.find(
       (c) => c.name.toLowerCase() === rawCat.toLowerCase(),
     );
@@ -113,7 +113,7 @@ export function MarketplacePage() {
       return;
     }
     const rawCat = qs.get('category')?.trim();
-    if (!rawCat) return;
+    if (!rawCat || rawCat.toLowerCase() === 'social media services') return;
     const matched = ALL_DIGITAL_CATEGORIES.find(
       (c) => c.name.toLowerCase() === rawCat.toLowerCase(),
     );
@@ -202,16 +202,21 @@ export function MarketplacePage() {
     subscriptionEntitlements?.planId ?? storeDraft?.intendedPlanId ?? 'starter';
   const selectedIds = storeDraft?.selectedProductIds ?? ['prod-01', 'prod-02'];
 
+  const visibleCatalogProducts = useMemo(
+    () => catalogProducts.filter((item) => item.category !== 'Social media services'),
+    [catalogProducts],
+  );
+
   const assistantRecommendations = useMemo(() => {
     return buildProductAssistantRecommendations({
       planId: effectivePlanId,
-      catalog: catalogProducts,
+      catalog: visibleCatalogProducts,
       markupPercent: storeDraft?.defaultMarkupPercent ?? 50,
       priceOverrides: storeDraft?.productPriceOverrides,
     });
   }, [
     effectivePlanId,
-    catalogProducts,
+    visibleCatalogProducts,
     storeDraft?.defaultMarkupPercent,
     storeDraft?.productPriceOverrides,
   ]);
@@ -219,14 +224,14 @@ export function MarketplacePage() {
   const categories = useMemo(() => {
     const pool =
       selectedTier === 'All'
-        ? catalogProducts
-        : catalogProducts.filter((item) => item.accessTier === selectedTier);
+        ? visibleCatalogProducts
+        : visibleCatalogProducts.filter((item) => item.accessTier === selectedTier);
     const unique = Array.from(new Set(pool.map((item) => item.category)));
     return ['All', ...unique];
-  }, [catalogProducts, selectedTier]);
+  }, [visibleCatalogProducts, selectedTier]);
 
   const filteredProducts = useMemo(() => {
-    return catalogProducts.filter((item) => {
+    return visibleCatalogProducts.filter((item) => {
       const matchesTier = selectedTier === 'All' || item.accessTier === selectedTier;
       const matchesCategory = selectedCategory === 'All' || item.category === selectedCategory;
       const q = searchQuery.trim().toLowerCase();
@@ -237,7 +242,7 @@ export function MarketplacePage() {
         item.category.toLowerCase().includes(q);
       return matchesTier && matchesCategory && matchesSearch;
     });
-  }, [catalogProducts, searchQuery, selectedTier, selectedCategory]);
+  }, [visibleCatalogProducts, searchQuery, selectedTier, selectedCategory]);
 
   const handleToggleProductInDraft = async (product: PublicCatalogProduct) => {
     if (!product.eligibleForCaller) {
@@ -379,7 +384,7 @@ export function MarketplacePage() {
         <PageHeader
           kicker="M4 Structured Catalog & Approved Supplier Foundation"
           title="Marketplace Catalogue & Assistant"
-          description="Starter includes Virtual numbers and Mobile airtime and data. Pro unlocks Social media services, Gaming products, Digital gift cards, USA eSIM services, Email addresses, and Proxy services."
+          description="Starter includes Virtual numbers and Mobile airtime and data. Pro unlocks Gaming products, Digital gift cards, USA eSIM services, Email addresses, and Proxy services. Social media services remain deferred and unavailable."
           action={
             <div className="inline-flex flex-wrap p-1 rounded-full bg-white border border-[#E5E5E0] gap-1">
               <button
@@ -456,7 +461,7 @@ export function MarketplacePage() {
                   size="sm"
                   onClick={() => navigate('/checkout?plan=pro&billing=monthly')}
                 >
-                  {effectivePlanId === 'pro' ? 'Manage Pro Plan' : 'Upgrade to Unlock All 8'}
+                  {effectivePlanId === 'pro' ? 'Manage Pro Plan' : 'Upgrade to Pro'}
                 </Button>
               </div>
             </Card>

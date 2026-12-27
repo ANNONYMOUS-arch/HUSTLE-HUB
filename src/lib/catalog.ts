@@ -63,6 +63,24 @@ export const ALLOWED_PRODUCT_CATEGORIES: ReadonlySet<string> = new Set(
   ALL_DIGITAL_CATEGORIES.map((c) => c.name),
 );
 
+export const DEFERRED_PRODUCT_CATEGORIES: ReadonlySet<string> = new Set(
+  ALL_DIGITAL_CATEGORIES.filter((c) => c.code.trim().toLowerCase() === 'deferred').map(
+    (c) => c.name,
+  ),
+);
+
+const DEFERRED_PRODUCT_CATEGORY_KEYS: ReadonlySet<string> = new Set(
+  Array.from(DEFERRED_PRODUCT_CATEGORIES, (name) => name.trim().toLowerCase()),
+);
+
+export function isCategoryDeferred(category: unknown): boolean {
+  if (typeof category !== 'string') {
+    return false;
+  }
+  const normalized = category.trim().replace(/\s+/g, ' ').toLowerCase();
+  return DEFERRED_PRODUCT_CATEGORY_KEYS.has(normalized);
+}
+
 export const PROHIBITED_PRODUCT_KEYWORDS = [
   'stolen',
   'cracked',

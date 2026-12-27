@@ -157,13 +157,13 @@ test('confirmed product catalogue strictly separates Starter & Pro from Pro Only
 });
 
 test('M1.2 landing content preserves product access boundaries, Naira hero demos, and 7 FAQs', () => {
-  assert.equal(CUSTOMER_NEED_CARDS.length, 8);
+  assert.equal(CUSTOMER_NEED_CARDS.length, 7);
   assert.equal(CUSTOMER_NEED_CARDS.filter((c) => c.badge === 'EVERY PLAN').length, 2);
-  assert.equal(CUSTOMER_NEED_CARDS.filter((c) => c.badge === 'PRO').length, 6);
+  assert.equal(CUSTOMER_NEED_CARDS.filter((c) => c.badge === 'PRO').length, 5);
   assert.equal(LANDING_FAQ_ITEMS.length, 7);
   assert.ok(HERO_DEMO_PRODUCTS.every((p) => p.retailNaira > p.wholesaleNaira));
-  assert.match(LANDING_PLANS.starter.pricePlaceholder, /Placeholder/i);
-  assert.match(LANDING_PLANS.pro.pricePlaceholder, /Placeholder/i);
+  assert.equal(LANDING_PLANS.starter.pricePlaceholder, '₦5,000/month');
+  assert.equal(LANDING_PLANS.pro.pricePlaceholder, '₦18,000/month');
 });
 
 test('M1.3 official subscription pricing matches confirmed Starter and Pro totals across all billing periods', () => {
@@ -237,56 +237,68 @@ test('Part K Customer Needs cards match required titles, statements, and plan ac
     })),
     [
       {
-        title: 'Virtual numbers',
-        request: 'I need a number for online verification.',
+        title: 'Virtual Numbers',
+        request: 'I need a number for a verification code.',
         badge: 'EVERY PLAN',
       },
       {
-        title: 'Social Media Services',
-        request: 'My business page needs more followers.',
+        title: 'Airtime & Data',
+        request: 'I need to recharge my phone or buy data.',
+        badge: 'EVERY PLAN',
+      },
+      {
+        title: 'Gaming',
+        request: 'I want gaming credits.',
         badge: 'PRO',
       },
       {
-        title: 'Gaming products',
-        request: 'I want Free Fire diamonds.',
-        badge: 'PRO',
-      },
-      {
-        title: 'Digital gift cards',
-        request: 'I want to buy a gift card.',
+        title: 'Gift Cards',
+        request: 'I want to buy a digital gift card.',
         badge: 'PRO',
       },
       {
         title: 'USA eSIM',
-        request: 'I need international mobile connectivity.',
+        request: 'I need mobile connectivity in the US.',
         badge: 'PRO',
       },
       {
-        title: 'Digital subscriptions',
-        request: 'I want a digital subscription.',
-        badge: 'EVERY PLAN',
-      },
-      {
-        title: 'Email services',
-        request: 'I need an email service.',
+        title: 'Email Addresses',
+        request: 'I need an email address for registration.',
         badge: 'PRO',
       },
       {
-        title: 'Proxy services',
-        request: 'I need international internet connectivity.',
+        title: 'Proxies',
+        request: 'I need an internet address from another country.',
         badge: 'PRO',
       },
     ],
   );
 
-  const socialCard = CUSTOMER_NEED_CARDS.find((card) => card.id === 'need-social-media');
-  assert.ok(socialCard);
+  // Deferred Social Media Services card and misleading follower/likes/views promo copy must be absent
   assert.equal(
-    socialCard.description,
-    'Grow your social media presence with eligible followers, likes and views for Instagram, TikTok and other supported platforms.',
+    CUSTOMER_NEED_CARDS.some((card) => card.id === 'need-social-media'),
+    false,
   );
-  assert.equal(socialCard.ctaLabel, 'Explore Social Media Services');
-  assert.equal(socialCard.ctaTargetCategory, 'Social media services');
+  for (const card of CUSTOMER_NEED_CARDS) {
+    assert.equal(
+      /followers|likes and views|guaranteed.*growth/i.test(`${card.title} ${card.request} ${card.description}`),
+      false,
+    );
+  }
+
+  // Deferred Social media services must not appear as an active Pro entitlement
+  assert.equal(
+    PLAN_DEFINITIONS.pro.features.some((f) => /social media services/i.test(f)),
+    false,
+  );
+  assert.equal(
+    LANDING_PLANS.pro.includes.some((f) => /social media services/i.test(f)),
+    false,
+  );
+  const deferredRow = PLAN_COMPARISON_MATRIX.find((r) => /social media services/i.test(r.feature));
+  assert.ok(deferredRow);
+  assert.equal(deferredRow.starter, 'Unavailable');
+  assert.equal(deferredRow.pro, 'Deferred / Unavailable');
 });
 
 test('Part K Supplier Marketplace categories, capabilities, and gross margin calculation are accurate', () => {

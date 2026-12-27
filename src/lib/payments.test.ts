@@ -145,6 +145,41 @@ test('M3 entitlement evaluator enforces Starter vs Pro boundaries and expiry rul
     Date.parse('2026-02-02T00:00:00.000Z'),
   );
   assert.equal(expiredSub.effectiveStatus, 'expired');
+  assert.equal(expiredSub.cancelAtPeriodEnd, false);
   assert.equal(expiredSub.canCreateNewSales, false);
   assert.equal(expiredSub.canReadExistingOrders, true);
+
+  // Cancel-at-period-end keeps paid access active until expiresAt
+  const cancelledFuture = evaluateSubscriptionEntitlements(
+    {
+      planId: 'pro',
+      status: 'active',
+      expiresAt: expiryIso,
+      cancelAtPeriodEnd: true,
+      cancelledAt: '2026-01-10T00:00:00.000Z',
+    },
+    Date.parse('2026-01-20T00:00:00.000Z'),
+  );
+  assert.equal(cancelledFuture.effectiveStatus, 'active');
+  assert.equal(cancelledFuture.cancelAtPeriodEnd, true);
+  assert.equal(cancelledFuture.canAccessProCategories, true);
+  assert.equal(cancelledFuture.canCreateNewSales, true);
+  assert.match(cancelledFuture.reason, /renewal cancelled/i);
+
+  // After expiresAt, cancel-at-period-end transitions to cancelled while keeping order history readable
+  const cancelledEnded = evaluateSubscriptionEntitlements(
+    {
+      planId: 'pro',
+      status: 'active',
+      expiresAt: expiryIso,
+      cancelAtPeriodEnd: true,
+      cancelledAt: '2026-01-10T00:00:00.000Z',
+    },
+    Date.parse('2026-02-02T00:00:00.000Z'),
+  );
+  assert.equal(cancelledEnded.effectiveStatus, 'cancelled');
+  assert.equal(cancelledEnded.cancelAtPeriodEnd, true);
+  assert.equal(cancelledEnded.canAccessProCategories, false);
+  assert.equal(cancelledEnded.canCreateNewSales, false);
+  assert.equal(cancelledEnded.canReadExistingOrders, true);
 });

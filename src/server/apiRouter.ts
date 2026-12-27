@@ -17,6 +17,46 @@ import {
   queryAllDocsPaginated,
 } from './supplierSuspension.ts';
 import {
+  ADMIN_DEFAULT_SCAN_CAP,
+  ADMIN_PAGE_SIZE_DEFAULT,
+  ADMIN_PAGE_SIZE_MAX,
+  assertValidAdminUidParam,
+  assertValidDateParam,
+  paginateAdminItems,
+  scanCollectionBounded,
+} from './adminReadService.ts';
+import {
+  ADMIN_PRICING_REFERENCE,
+  buildAdminOverviewSnapshot,
+  sanitizeAdminActivityLog,
+  sanitizeAdminPolicyAcceptance,
+  sanitizeAdminPromoRedemption,
+  sanitizeAdminSubscriptionPayment,
+  sanitizeAdminSubscriptionRow,
+  type AdminUserDirectoryRow,
+} from '../lib/adminAnalytics.ts';
+import {
+  evaluateAdminProductSellability,
+  type AdminProductRow,
+  type AdminProductSource,
+  type AdminSupplierActivityItem,
+  type AdminSupplierRow,
+  type AdminVirtualNumberOfferingRow,
+} from '../lib/adminGovernance.ts';
+import {
+  buildAdminFinanceTransactionRows,
+  buildAdminWalletRows,
+  computeAdminFinanceOverview,
+  maskAccountHolderName,
+  maskPayoutAccountNumber,
+  parseLedgerEntries,
+  sanitizeAdminWithdrawalRow,
+  sortIsoDesc,
+  toLedgerTransactionRecord,
+  type FinanceSourceType,
+} from '../lib/adminFinance.ts';
+import { buildAdminSupportOverview } from '../lib/adminSupport.ts';
+import {
   buildSandboxPaymentInstructions,
   computeServerVerificationProof,
   isSandboxPaymentMode,
@@ -38,10 +78,15 @@ import {
 } from '../lib/payments.ts';
 import { DEMO_CATALOG_PRODUCTS } from '../data/mockCatalog.ts';
 import {
+  CURRENT_PRIVACY_VERSION,
+  CURRENT_TERMS_VERSION,
+} from '../data/legalPolicies.ts';
+import {
   buildProductAssistantRecommendations,
   CANONICAL_DEMO_PRODUCTS,
   computeResellerPriceKobo,
   DEFAULT_PLATFORM_FEE_BPS,
+  isCategoryDeferred,
   isCategoryProOnly,
   sanitizeCatalogProductForReseller,
   validateProductCompliance,
@@ -136,6 +181,8 @@ import {
   DEFAULT_OPTION_A_PLATFORM_FEE_BPS,
 } from '../lib/profitEngine.ts';
 import {
+  DEMO_SEED_CORRIDOR_ISO_CODES,
+  VIRTUAL_NUMBER_COUNTRIES,
   VIRTUAL_NUMBER_REGIONS,
   type VirtualNumberRegion,
 } from '../data/virtualNumberCountries.ts';
@@ -166,8 +213,15 @@ export interface CreateApiV1RouterOptions {
 const registerProfileSchema = z.object({
   fullName: z.string().trim().min(2).max(120),
   acceptedTerms: z.literal(true),
+  termsVersion: z.string().trim().min(2).max(64).optional(),
+  privacyPolicyVersion: z.string().trim().min(2).max(64).optional(),
+  acceptanceSource: z.enum(['signup_email', 'signup_google', 'policy_reaccept']).optional(),
   intendedPlanId: z.enum(['starter', 'pro']).optional(),
   intendedBillingPeriod: z.enum(['monthly', 'quarterly', 'yearly']).optional(),
+});
+
+const cancelSubscriptionSchema = z.object({
+  reason: z.string().trim().max(280).optional(),
 });
 
 const storeDraftSchema = z.object({
@@ -507,6 +561,12 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
   const verifyToken = options.verifyToken ?? createDefaultTokenVerifier();
   const requireAuth = createRequireFirebaseAuth(verifyToken);
 
+  const generateAuditLogId = (tag = '', nowMs = Date.now()): string => {
+    const safeTag = tag.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
+    const entropy = crypto.randomBytes(6).toString('hex');
+    return safeTag ? `log_${nowMs}_${safeTag}_${entropy}` : `log_${nowMs}_${entropy}`;
+  };
+
   const authRateLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 60,
@@ -589,14 +649,43 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
     return { isAdmin: false, source: 'none', hasAdminMarker: false };
   };
 
+  const loadLatestPolicyAcceptance = async (
+    db: FirestoreClient,
+    uid: string,
+    idToken: string,
+  ): Promise<Record<string, unknown> | null> => {
+    try {
+      const rows = await db.runQuery(
+        {
+          collectionId: 'policyAcceptances',
+          filters: [{ field: 'uid', op: 'EQUAL', value: uid }],
+          limit: 20,
+        },
+        idToken,
+      );
+      if (!rows.length) return null;
+      const sorted = rows
+        .map((row) => ({ acceptanceId: row.id, ...row.data }))
+        .sort((a, b) => {
+          const aMs = Date.parse(String((a as { acceptedAt?: string }).acceptedAt ?? ''));
+          const bMs = Date.parse(String((b as { acceptedAt?: string }).acceptedAt ?? ''));
+          return (Number.isFinite(bMs) ? bMs : 0) - (Number.isFinite(aMs) ? aMs : 0);
+        });
+      return sorted[0] ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   // Auth & profile endpoints
   router.get('/auth/me', authRateLimiter, requireAuth, async (req, res, next) => {
     try {
       const caller = req.firebaseAuth!;
       const db = getFirestore();
-      const [userDoc, adminAccess] = await Promise.all([
+      const [userDoc, adminAccess, policyAcceptance] = await Promise.all([
         db.getDoc(`users/${caller.uid}`, caller.idToken),
         evaluateAdminAccess(caller, db),
+        loadLatestPolicyAcceptance(db, caller.uid, caller.idToken),
       ]);
 
       res.status(200).json({
@@ -604,6 +693,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         email: caller.email,
         emailVerified: caller.emailVerified,
         profile: userDoc,
+        policyAcceptance,
         isAdmin: adminAccess.isAdmin,
         adminAuthority: adminAccess.source,
         hasAdminMarker: adminAccess.hasAdminMarker,
@@ -624,12 +714,35 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         );
       }
 
+      if (parsed.data.termsVersion && parsed.data.termsVersion !== CURRENT_TERMS_VERSION) {
+        throw new ApiHttpError(
+          400,
+          'INVALID_TERMS_VERSION',
+          `Please review and accept the current Terms of Service version (${CURRENT_TERMS_VERSION}).`,
+        );
+      }
+      if (
+        parsed.data.privacyPolicyVersion &&
+        parsed.data.privacyPolicyVersion !== CURRENT_PRIVACY_VERSION
+      ) {
+        throw new ApiHttpError(
+          400,
+          'INVALID_PRIVACY_VERSION',
+          `Please review and accept the current Privacy Policy version (${CURRENT_PRIVACY_VERSION}).`,
+        );
+      }
+
       const caller = req.firebaseAuth!;
       const db = getFirestore();
       const existingUser = await db.getDoc(`users/${caller.uid}`, caller.idToken);
 
       if (existingUser) {
-        res.status(200).json({ profile: existingUser, created: false });
+        const existingAcceptance = await loadLatestPolicyAcceptance(db, caller.uid, caller.idToken);
+        res.status(200).json({
+          profile: existingUser,
+          policyAcceptance: existingAcceptance,
+          created: false,
+        });
         return;
       }
 
@@ -651,9 +764,47 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         newProfile.intendedBillingPeriod = parsed.data.intendedBillingPeriod;
       }
 
-      await db.createDoc(`users/${caller.uid}`, newProfile, caller.idToken);
-      const saved = await db.getDoc(`users/${caller.uid}`, caller.idToken);
-      res.status(201).json({ profile: saved ?? newProfile, created: true });
+      const acceptanceNowIso = new Date().toISOString();
+      const acceptanceId = `acc_${Date.now()}_${caller.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'user'}`;
+      const acceptanceData: Record<string, unknown> = {
+        acceptanceId,
+        uid: caller.uid,
+        termsVersion: parsed.data.termsVersion ?? CURRENT_TERMS_VERSION,
+        privacyPolicyVersion: parsed.data.privacyPolicyVersion ?? CURRENT_PRIVACY_VERSION,
+        explicitAcceptance: true,
+        source:
+          parsed.data.acceptanceSource ??
+          (caller.emailVerified ? 'signup_google' : 'signup_email'),
+        acceptedAt: acceptanceNowIso,
+      };
+
+      await db.commitWrites(
+        [
+          {
+            type: 'create',
+            docPath: `users/${caller.uid}`,
+            data: newProfile,
+            serverTimestamps: ['createdAt', 'updatedAt'],
+          },
+          {
+            type: 'create',
+            docPath: `policyAcceptances/${acceptanceId}`,
+            data: acceptanceData,
+            serverTimestamps: ['createdAt', 'updatedAt'],
+          },
+        ],
+        caller.idToken,
+      );
+
+      const [saved, savedAcceptance] = await Promise.all([
+        db.getDoc(`users/${caller.uid}`, caller.idToken),
+        db.getDoc(`policyAcceptances/${acceptanceId}`, caller.idToken),
+      ]);
+      res.status(201).json({
+        profile: saved ?? newProfile,
+        policyAcceptance: savedAcceptance ?? acceptanceData,
+        created: true,
+      });
     } catch (err) {
       next(err);
     }
@@ -788,9 +939,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           );
         }
 
-        // Enforce Starter vs Pro product & pricing rules server-side
+        // Enforce Starter vs Pro product & pricing rules server-side and exclude deferred categories
         const eligibleIds = new Set(
-          getEligibleProductsForPlan(input.intendedPlanId).map((product) => product.id),
+          getEligibleProductsForPlan(input.intendedPlanId)
+            .filter((product) => !isCategoryDeferred(product.category))
+            .map((product) => product.id),
         );
         const filteredProductIds = Array.from(
           new Set(input.selectedProductIds.filter((id) => eligibleIds.has(id))),
@@ -943,7 +1096,54 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
     },
   );
 
-  // Admin route gate: rejects non-admins with 403
+  const adminUsersQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    plan: z.enum(['all', 'starter', 'pro', 'none']).default('all'),
+    role: z.enum(['all', 'reseller', 'admin', 'supplier']).default('all'),
+    registeredFrom: z.string().trim().max(10).optional(),
+    registeredTo: z.string().trim().max(10).optional(),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminSubscriptionsQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    plan: z.enum(['all', 'starter', 'pro']).default('all'),
+    status: z.enum(['all', 'active', 'expired', 'cancelled', 'pending', 'inactive']).default('all'),
+    billingPeriod: z.enum(['all', 'monthly', 'quarterly', 'yearly']).default('all'),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminPaymentsQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    plan: z.enum(['all', 'starter', 'pro']).default('all'),
+    status: z.enum(['all', 'pending', 'successful', 'failed', 'expired', 'refunded']).default('all'),
+    billingPeriod: z.enum(['all', 'monthly', 'quarterly', 'yearly']).default('all'),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminPromoQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    plan: z.enum(['all', 'starter', 'pro']).default('all'),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const buildAdminUserMap = (users: Array<{ id: string; data: Record<string, unknown> }>) => {
+    const map = new Map<string, { fullName: string; email: string }>();
+    for (const u of users) {
+      const uid = typeof u.data.uid === 'string' && u.data.uid ? u.data.uid : u.id;
+      map.set(uid, {
+        fullName: typeof u.data.fullName === 'string' ? u.data.fullName : '',
+        email: typeof u.data.email === 'string' ? u.data.email : '',
+      });
+    }
+    return map;
+  };
+
+  // Admin overview dashboard: rejects non-admins with 403 and aggregates strictly from real records.
   router.get('/admin/overview', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
     try {
       const caller = req.firebaseAuth!;
@@ -958,17 +1158,1502 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         );
       }
 
+      const [
+        usersScan,
+        storesScan,
+        subsScan,
+        subPaymentsScan,
+        ordersScan,
+        refundsScan,
+        ledgerScan,
+        withdrawalsScan,
+        suppliersScan,
+        productsScan,
+        auditScan,
+      ] = await Promise.all([
+        scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'stores', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'subscriptions', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'subscriptionPayments', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'orders', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'refunds', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'withdrawals', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'suppliers', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'products', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'auditLogs', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+      ]);
+
+      const truncatedCollections: string[] = [];
+      if (usersScan.truncated) truncatedCollections.push('users');
+      if (storesScan.truncated) truncatedCollections.push('stores');
+      if (subsScan.truncated) truncatedCollections.push('subscriptions');
+      if (subPaymentsScan.truncated) truncatedCollections.push('subscriptionPayments');
+      if (ordersScan.truncated) truncatedCollections.push('orders');
+      if (refundsScan.truncated) truncatedCollections.push('refunds');
+      if (ledgerScan.truncated) truncatedCollections.push('ledgerTransactions');
+      if (withdrawalsScan.truncated) truncatedCollections.push('withdrawals');
+      if (suppliersScan.truncated) truncatedCollections.push('suppliers');
+      if (productsScan.truncated) truncatedCollections.push('products');
+      if (auditScan.truncated) truncatedCollections.push('auditLogs');
+
+      const snapshot = buildAdminOverviewSnapshot({
+        users: usersScan.rows,
+        stores: storesScan.rows,
+        subscriptions: subsScan.rows,
+        subscriptionPayments: subPaymentsScan.rows,
+        orders: ordersScan.rows,
+        refunds: refundsScan.rows,
+        ledgerTransactions: ledgerScan.rows,
+        withdrawals: withdrawalsScan.rows,
+        suppliers: suppliersScan.rows,
+        products: productsScan.rows,
+        auditLogs: auditScan.rows,
+        scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+        truncatedCollections,
+      });
+
       res.status(200).json({
         status: 'ok',
         adminUid: caller.uid,
         adminEmail: caller.email,
         adminAuthority: adminAccess.source,
         hasAdminMarker: adminAccess.hasAdminMarker,
+        ...snapshot,
       });
     } catch (err) {
       next(err);
     }
   });
+
+  // Phase 4.3 — Read-only Admin User Directory
+  router.get('/admin/users', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
+    try {
+      const caller = req.firebaseAuth!;
+      const db = getFirestore();
+      await assertAdmin(caller, db);
+
+      const parsed = adminUsersQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid user directory query parameters.');
+      }
+
+      const { q, plan, role, registeredFrom, registeredTo, cursor, limit } = parsed.data;
+      const fromMs = assertValidDateParam(registeredFrom, 'registeredFrom');
+      const toMsRaw = assertValidDateParam(registeredTo, 'registeredTo');
+      const toMs = toMsRaw !== null ? toMsRaw + 24 * 60 * 60 * 1000 - 1 : null;
+
+      if (fromMs !== null && toMs !== null && fromMs > toMs) {
+        throw new ApiHttpError(
+          400,
+          'INVALID_DATE_FILTER',
+          'Start date cannot be after end date.',
+        );
+      }
+
+      const [usersScan, subsScan, storesScan] = await Promise.all([
+        scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'subscriptions', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'stores', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+      ]);
+
+      const subByUid = new Map<string, Record<string, unknown>>();
+      for (const s of subsScan.rows) {
+        const uid = typeof s.data.uid === 'string' && s.data.uid ? s.data.uid : s.id;
+        subByUid.set(uid, s.data);
+      }
+
+      const storeByUid = new Map<string, Record<string, unknown>>();
+      for (const st of storesScan.rows) {
+        const uid = typeof st.data.uid === 'string' && st.data.uid ? st.data.uid : st.id;
+        storeByUid.set(uid, st.data);
+      }
+
+      const needle = (q ?? '').toLowerCase();
+      const nowMs = Date.now();
+
+      const rows: AdminUserDirectoryRow[] = [];
+      for (const u of usersScan.rows) {
+        const d = u.data;
+        const uid = typeof d.uid === 'string' && d.uid ? d.uid : u.id;
+        const fullName = typeof d.fullName === 'string' ? d.fullName : '';
+        const email = typeof d.email === 'string' ? d.email : '';
+        const userRole = typeof d.role === 'string' && d.role ? d.role : 'reseller';
+        const createdAt = typeof d.createdAt === 'string' ? d.createdAt : '';
+
+        const subRaw = subByUid.get(uid);
+        const ent = evaluateSubscriptionEntitlements(
+          subRaw ? (subRaw as Partial<SubscriptionRecord>) : null,
+          nowMs,
+        );
+        const effectivePlan: 'starter' | 'pro' | null =
+          subRaw && (subRaw.planId === 'pro' || subRaw.planId === 'starter')
+            ? subRaw.planId
+            : null;
+
+        if (needle) {
+          const hay = `${fullName} ${email} ${uid}`.toLowerCase();
+          if (!hay.includes(needle)) continue;
+        }
+        if (role !== 'all' && userRole.toLowerCase() !== role) continue;
+        if (plan === 'none' && effectivePlan !== null) continue;
+        if ((plan === 'starter' || plan === 'pro') && effectivePlan !== plan) continue;
+
+        if (fromMs !== null || toMs !== null) {
+          const createdMs = createdAt ? Date.parse(createdAt) : NaN;
+          if (!Number.isFinite(createdMs)) continue;
+          if (fromMs !== null && createdMs < fromMs) continue;
+          if (toMs !== null && createdMs > toMs) continue;
+        }
+
+        const store = storeByUid.get(uid);
+        rows.push({
+          uid,
+          fullName,
+          email,
+          role: userRole,
+          emailVerified: d.emailVerified === true,
+          onboardingCompleted: d.onboardingCompleted === true,
+          subscriptionPlan: effectivePlan,
+          subscriptionStatus: ent.effectiveStatus,
+          hasStore: Boolean(store),
+          storeName: store && typeof store.storeName === 'string' ? store.storeName : '',
+          createdAt,
+        });
+      }
+
+      rows.sort((a, b) => {
+        const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+        const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+        if (tb !== ta) return tb - ta;
+        return a.uid.localeCompare(b.uid);
+      });
+
+      const { page, nextCursor, totalMatched } = paginateAdminItems(rows, cursor, limit);
+
+      res.status(200).json({
+        items: page,
+        nextCursor,
+        totalMatched,
+        pageSize: limit,
+        truncated: usersScan.truncated || subsScan.truncated || storesScan.truncated,
+        environment: 'sandbox',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Phase 4.3 — Read-only Admin Individual User Details
+  router.get('/admin/users/:uid', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
+    try {
+      const caller = req.firebaseAuth!;
+      const db = getFirestore();
+      await assertAdmin(caller, db);
+
+      const targetUid = assertValidAdminUidParam(String(req.params.uid ?? ''));
+
+      const [userDoc, storeDoc, subDoc, ordersScan, policyScan, actorAuditScan, resourceAuditScan] =
+        await Promise.all([
+          db.getDoc(`users/${targetUid}`, caller.idToken),
+          db.getDoc(`stores/${targetUid}`, caller.idToken).catch(() => null),
+          db.getDoc(`subscriptions/${targetUid}`, caller.idToken).catch(() => null),
+          scanCollectionBounded(db, 'orders', caller.idToken, {
+            filters: [{ field: 'resellerId', op: 'EQUAL', value: targetUid }],
+            maxDocs: 200,
+          }).catch(() => ({ rows: [], truncated: false })),
+          scanCollectionBounded(db, 'policyAcceptances', caller.idToken, {
+            filters: [{ field: 'uid', op: 'EQUAL', value: targetUid }],
+            maxDocs: 50,
+          }).catch(() => ({ rows: [], truncated: false })),
+          scanCollectionBounded(db, 'auditLogs', caller.idToken, {
+            filters: [{ field: 'actorUid', op: 'EQUAL', value: targetUid }],
+            maxDocs: 30,
+          }).catch(() => ({ rows: [], truncated: false })),
+          scanCollectionBounded(db, 'auditLogs', caller.idToken, {
+            filters: [{ field: 'resourceId', op: 'EQUAL', value: targetUid }],
+            maxDocs: 30,
+          }).catch(() => ({ rows: [], truncated: false })),
+        ]);
+
+      if (!userDoc) {
+        throw new ApiHttpError(404, 'USER_NOT_FOUND', 'User record not found.');
+      }
+
+      const truncatedSources: string[] = [];
+      if (ordersScan.truncated) truncatedSources.push('orders');
+      if (policyScan.truncated) truncatedSources.push('policyAcceptances');
+      if (actorAuditScan.truncated || resourceAuditScan.truncated) truncatedSources.push('auditLogs');
+
+      const entitlements = evaluateSubscriptionEntitlements(
+        subDoc ? (subDoc as Partial<SubscriptionRecord>) : null,
+      );
+
+      let completedOrders = 0;
+      let failedOrders = 0;
+      let pendingOrders = 0;
+      let refundedOrders = 0;
+      let totalVolumeKobo = 0;
+
+      const sortedOrders = [...ordersScan.rows].sort((a, b) => {
+        const ta = typeof a.data.createdAt === 'string' ? Date.parse(a.data.createdAt) : 0;
+        const tb = typeof b.data.createdAt === 'string' ? Date.parse(b.data.createdAt) : 0;
+        return tb - ta;
+      });
+
+      for (const o of sortedOrders) {
+        const st = typeof o.data.orderStatus === 'string' ? o.data.orderStatus : '';
+        if (st === 'completed' || st === 'fulfilled') completedOrders += 1;
+        else if (st === 'failed') failedOrders += 1;
+        else if (st === 'refunded') refundedOrders += 1;
+        else if (
+          st === 'pending_payment' ||
+          st === 'paid' ||
+          st === 'processing' ||
+          st === 'refund_pending'
+        ) {
+          pendingOrders += 1;
+        }
+        if (typeof o.data.totalAmountKobo === 'number' && Number.isFinite(o.data.totalAmountKobo)) {
+          totalVolumeKobo += Math.max(0, Math.trunc(o.data.totalAmountKobo));
+        }
+      }
+
+      // Deduplicate audit logs across actorUid and resourceId matches
+      const auditMap = new Map<string, { id: string; data: Record<string, unknown> }>();
+      for (const row of [...actorAuditScan.rows, ...resourceAuditScan.rows]) {
+        auditMap.set(row.id, row);
+      }
+      const recentActivity = Array.from(auditMap.values())
+        .map(sanitizeAdminActivityLog)
+        .sort((a, b) => {
+          const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+          const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+          return tb - ta;
+        })
+        .slice(0, 12);
+
+      const policyAcceptances = policyScan.rows
+        .map(sanitizeAdminPolicyAcceptance)
+        .sort((a, b) => {
+          const ta = a.acceptedAt ? Date.parse(a.acceptedAt) : 0;
+          const tb = b.acceptedAt ? Date.parse(b.acceptedAt) : 0;
+          return tb - ta;
+        });
+
+      res.status(200).json({
+        environment: 'sandbox',
+        user: {
+          uid: typeof userDoc.uid === 'string' && userDoc.uid ? userDoc.uid : targetUid,
+          fullName: typeof userDoc.fullName === 'string' ? userDoc.fullName : '',
+          email: typeof userDoc.email === 'string' ? userDoc.email : '',
+          role: typeof userDoc.role === 'string' && userDoc.role ? userDoc.role : 'reseller',
+          emailVerified: userDoc.emailVerified === true,
+          onboardingCompleted: userDoc.onboardingCompleted === true,
+          intendedPlanId: typeof userDoc.intendedPlanId === 'string' ? userDoc.intendedPlanId : '',
+          intendedBillingPeriod:
+            typeof userDoc.intendedBillingPeriod === 'string' ? userDoc.intendedBillingPeriod : '',
+          createdAt: typeof userDoc.createdAt === 'string' ? userDoc.createdAt : '',
+          updatedAt: typeof userDoc.updatedAt === 'string' ? userDoc.updatedAt : '',
+        },
+        store: storeDoc
+          ? {
+              storeName: typeof storeDoc.storeName === 'string' ? storeDoc.storeName : '',
+              storeSlug: typeof storeDoc.storeSlug === 'string' ? storeDoc.storeSlug : '',
+              description: typeof storeDoc.description === 'string' ? storeDoc.description : '',
+              wizardStep: typeof storeDoc.wizardStep === 'number' ? storeDoc.wizardStep : 0,
+              onboardingCompleted: storeDoc.onboardingCompleted === true,
+              updatedAt: typeof storeDoc.updatedAt === 'string' ? storeDoc.updatedAt : '',
+            }
+          : null,
+        subscription: {
+          record: subDoc
+            ? {
+                planId: typeof subDoc.planId === 'string' ? subDoc.planId : '',
+                billingPeriod: typeof subDoc.billingPeriod === 'string' ? subDoc.billingPeriod : '',
+                status: (typeof subDoc.status === 'string' ? subDoc.status : 'inactive') as SubscriptionRecord['status'],
+                effectiveStatus: entitlements.effectiveStatus,
+                amountKobo: typeof subDoc.amountKobo === 'number' ? Math.trunc(subDoc.amountKobo) : 0,
+                renewalAmountKobo:
+                  typeof subDoc.renewalAmountKobo === 'number'
+                    ? Math.trunc(subDoc.renewalAmountKobo)
+                    : typeof subDoc.amountKobo === 'number'
+                      ? Math.trunc(subDoc.amountKobo)
+                      : 0,
+                introPromoApplied: subDoc.introPromoApplied === true,
+                introPromoRedeemed: subDoc.introPromoRedeemed === true,
+                cancelAtPeriodEnd: subDoc.cancelAtPeriodEnd === true,
+                cancelledAt: typeof subDoc.cancelledAt === 'string' ? subDoc.cancelledAt : '',
+                startedAt: typeof subDoc.startedAt === 'string' ? subDoc.startedAt : '',
+                expiresAt: typeof subDoc.expiresAt === 'string' ? subDoc.expiresAt : '',
+              }
+            : null,
+          entitlements,
+        },
+        orderSummary: {
+          totalOrders: sortedOrders.length,
+          completedOrders,
+          failedOrders,
+          pendingOrders,
+          refundedOrders,
+          totalVolumeKobo,
+          // Intentionally omits customer contact PII (email/phone/address)
+          recentOrders: sortedOrders.slice(0, 10).map((o) => ({
+            orderId: typeof o.data.orderId === 'string' && o.data.orderId ? o.data.orderId : o.id,
+            productName: typeof o.data.productName === 'string' ? o.data.productName : '',
+            category: typeof o.data.category === 'string' ? o.data.category : '',
+            orderStatus: typeof o.data.orderStatus === 'string' ? o.data.orderStatus : '',
+            paymentStatus: typeof o.data.paymentStatus === 'string' ? o.data.paymentStatus : '',
+            totalAmountKobo:
+              typeof o.data.totalAmountKobo === 'number' ? Math.trunc(o.data.totalAmountKobo) : 0,
+            resellerEarningsKobo:
+              typeof o.data.resellerEarningsKobo === 'number'
+                ? Math.trunc(o.data.resellerEarningsKobo)
+                : 0,
+            createdAt: typeof o.data.createdAt === 'string' ? o.data.createdAt : '',
+          })),
+        },
+        recentActivity,
+        policyAcceptances,
+        truncatedSources,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Phase 4.3 — Read-only Admin Subscription Directory
+  router.get('/admin/subscriptions', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
+    try {
+      const caller = req.firebaseAuth!;
+      const db = getFirestore();
+      await assertAdmin(caller, db);
+
+      const parsed = adminSubscriptionsQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid subscription query parameters.');
+      }
+
+      const { q, plan, status, billingPeriod, cursor, limit } = parsed.data;
+      const [subsScan, usersScan, paymentsScan] = await Promise.all([
+        scanCollectionBounded(db, 'subscriptions', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'subscriptionPayments', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+      ]);
+
+      const userMap = buildAdminUserMap(usersScan.rows);
+      const paymentCounts = new Map<string, number>();
+      for (const p of paymentsScan.rows) {
+        const uid = typeof p.data.uid === 'string' ? p.data.uid : '';
+        if (uid) paymentCounts.set(uid, (paymentCounts.get(uid) ?? 0) + 1);
+      }
+
+      const needle = (q ?? '').toLowerCase();
+      const nowMs = Date.now();
+      const items = subsScan.rows
+        .map((doc) => sanitizeAdminSubscriptionRow(doc, userMap, paymentCounts, nowMs).row)
+        .filter((row) => {
+          if (plan !== 'all' && row.planId !== plan) return false;
+          if (billingPeriod !== 'all' && row.billingPeriod !== billingPeriod) return false;
+          if (status !== 'all' && row.effectiveStatus !== status && row.recordedStatus !== status) {
+            return false;
+          }
+          if (needle) {
+            const hay = `${row.subscriberName} ${row.subscriberEmail} ${row.uid} ${row.lastPaymentRef}`.toLowerCase();
+            if (!hay.includes(needle)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const ta = a.updatedAt ? Date.parse(a.updatedAt) : a.startedAt ? Date.parse(a.startedAt) : 0;
+          const tb = b.updatedAt ? Date.parse(b.updatedAt) : b.startedAt ? Date.parse(b.startedAt) : 0;
+          if (tb !== ta) return tb - ta;
+          return a.uid.localeCompare(b.uid);
+        });
+
+      const { page, nextCursor, totalMatched } = paginateAdminItems(items, cursor, limit);
+
+      res.status(200).json({
+        items: page,
+        nextCursor,
+        totalMatched,
+        pageSize: limit,
+        truncated: subsScan.truncated || usersScan.truncated || paymentsScan.truncated,
+        environment: 'sandbox',
+        pricingReference: ADMIN_PRICING_REFERENCE,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Phase 4.3 — Read-only Admin Individual Subscription Detail
+  router.get('/admin/subscriptions/:uid', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
+    try {
+      const caller = req.firebaseAuth!;
+      const db = getFirestore();
+      await assertAdmin(caller, db);
+
+      const targetUid = assertValidAdminUidParam(String(req.params.uid ?? ''));
+      const [subDoc, userDoc, paymentsScan] = await Promise.all([
+        db.getDoc(`subscriptions/${targetUid}`, caller.idToken),
+        db.getDoc(`users/${targetUid}`, caller.idToken).catch(() => null),
+        scanCollectionBounded(db, 'subscriptionPayments', caller.idToken, {
+          filters: [{ field: 'uid', op: 'EQUAL', value: targetUid }],
+          maxDocs: 100,
+        }).catch(() => ({ rows: [], truncated: false })),
+      ]);
+
+      if (!subDoc) {
+        throw new ApiHttpError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription record not found.');
+      }
+
+      const userMap = new Map<string, { fullName: string; email: string }>();
+      if (userDoc) {
+        userMap.set(targetUid, {
+          fullName: typeof userDoc.fullName === 'string' ? userDoc.fullName : '',
+          email: typeof userDoc.email === 'string' ? userDoc.email : '',
+        });
+      }
+
+      const paymentCounts = new Map<string, number>([[targetUid, paymentsScan.rows.length]]);
+      const { row, entitlements } = sanitizeAdminSubscriptionRow(
+        { id: targetUid, data: subDoc },
+        userMap,
+        paymentCounts,
+      );
+
+      // Strictly strips `serverProof` & `idempotencyKey`.
+      const payments = paymentsScan.rows
+        .map((doc) => sanitizeAdminSubscriptionPayment(doc, userMap))
+        .sort((a, b) => {
+          const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+          const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+          return tb - ta;
+        });
+
+      res.status(200).json({
+        environment: 'sandbox',
+        subscription: row,
+        entitlements,
+        payments,
+        paymentsTruncated: paymentsScan.truncated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Phase 4.3 — Read-only Admin Subscription Payment History (omits serverProof)
+  router.get('/admin/subscription-payments', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
+    try {
+      const caller = req.firebaseAuth!;
+      const db = getFirestore();
+      await assertAdmin(caller, db);
+
+      const parsed = adminPaymentsQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid payment history query parameters.');
+      }
+
+      const { q, plan, status, billingPeriod, cursor, limit } = parsed.data;
+      const [paymentsScan, usersScan] = await Promise.all([
+        scanCollectionBounded(db, 'subscriptionPayments', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+      ]);
+
+      const userMap = buildAdminUserMap(usersScan.rows);
+      const needle = (q ?? '').toLowerCase();
+
+      const items = paymentsScan.rows
+        .map((doc) => sanitizeAdminSubscriptionPayment(doc, userMap))
+        .filter((row) => {
+          if (plan !== 'all' && row.planId !== plan) return false;
+          if (status !== 'all' && row.status !== status) return false;
+          if (billingPeriod !== 'all' && row.billingPeriod !== billingPeriod) return false;
+          if (needle) {
+            const hay = `${row.reference} ${row.subscriberName} ${row.subscriberEmail} ${row.uid}`.toLowerCase();
+            if (!hay.includes(needle)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+          const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+          if (tb !== ta) return tb - ta;
+          return a.reference.localeCompare(b.reference);
+        });
+
+      const { page, nextCursor, totalMatched } = paginateAdminItems(items, cursor, limit);
+
+      res.status(200).json({
+        items: page,
+        nextCursor,
+        totalMatched,
+        pageSize: limit,
+        truncated: paymentsScan.truncated || usersScan.truncated,
+        environment: 'sandbox',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Phase 4.3 — Read-only Admin Promotional Redemption Tracking (omits raw emailHash)
+  router.get('/admin/promo-redemptions', authRateLimiter, requireAuth, requireVerifiedEmail, async (req, res, next) => {
+    try {
+      const caller = req.firebaseAuth!;
+      const db = getFirestore();
+      await assertAdmin(caller, db);
+
+      const parsed = adminPromoQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid promo redemption query parameters.');
+      }
+
+      const { q, plan, cursor, limit } = parsed.data;
+      const [promosScan, usersScan] = await Promise.all([
+        scanCollectionBounded(db, 'promoRedemptions', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+      ]);
+
+      const userMap = buildAdminUserMap(usersScan.rows);
+      const needle = (q ?? '').toLowerCase();
+
+      const items = promosScan.rows
+        .map((doc) => sanitizeAdminPromoRedemption(doc, userMap))
+        .filter((row) => {
+          if (plan !== 'all' && row.planId !== plan) return false;
+          if (needle) {
+            const hay = `${row.promoCode} ${row.subscriberName} ${row.subscriberEmail} ${row.uid} ${row.paymentRef}`.toLowerCase();
+            if (!hay.includes(needle)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const ta = a.redeemedAt ? Date.parse(a.redeemedAt) : 0;
+          const tb = b.redeemedAt ? Date.parse(b.redeemedAt) : 0;
+          if (tb !== ta) return tb - ta;
+          return a.redemptionId.localeCompare(b.redemptionId);
+        });
+
+      const { page, nextCursor, totalMatched } = paginateAdminItems(items, cursor, limit);
+
+      res.status(200).json({
+        items: page,
+        nextCursor,
+        totalMatched,
+        pageSize: limit,
+        truncated: promosScan.truncated || usersScan.truncated,
+        environment: 'sandbox',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // PHASE 4.5 — SUPER ADMIN FINANCIAL OPERATIONS (STRICTLY READ-ONLY)
+  // =========================================================================
+
+  const adminFinanceOverviewQuerySchema = z.object({
+    from: z.string().trim().max(16).optional(),
+    to: z.string().trim().max(16).optional(),
+  });
+
+  const adminFinanceTransactionsQuerySchema = z.object({
+    q: z.string().trim().max(100).optional(),
+    sourceType: z
+      .enum(['all', 'order', 'subscription_payment', 'refund', 'withdrawal', 'ledger_entry'])
+      .default('all'),
+    status: z.string().trim().max(48).default('all'),
+    from: z.string().trim().max(16).optional(),
+    to: z.string().trim().max(16).optional(),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminFinanceWalletsQuerySchema = z.object({
+    q: z.string().trim().max(100).optional(),
+    walletStatus: z
+      .enum(['all', 'derived_active', 'negative_deficit', 'no_ledger_activity'])
+      .default('all'),
+    discrepancyOnly: z.enum(['true', 'false']).optional(),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminFinanceWithdrawalsQuerySchema = z.object({
+    q: z.string().trim().max(100).optional(),
+    status: z
+      .enum([
+        'all',
+        'requested',
+        'pending_review',
+        'approved',
+        'processing',
+        'completed',
+        'rejected',
+        'failed',
+        'cancelled',
+      ])
+      .default('all'),
+    from: z.string().trim().max(16).optional(),
+    to: z.string().trim().max(16).optional(),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  function resolveAdminUserMap(
+    rows: Array<{ id: string; data: Record<string, unknown> }>,
+  ): Map<string, { fullName: string; email: string }> {
+    const map = new Map<string, { fullName: string; email: string }>();
+    for (const u of rows) {
+      const uid = typeof u.data.uid === 'string' && u.data.uid ? u.data.uid : u.id;
+      map.set(uid, {
+        fullName: typeof u.data.fullName === 'string' ? u.data.fullName : '',
+        email: typeof u.data.email === 'string' ? u.data.email : '',
+      });
+    }
+    return map;
+  }
+
+  function parseOptionalDateBounds(from?: string, to?: string): {
+    fromMs: number | null;
+    toMsInclusive: number | null;
+  } {
+    const fromMs = assertValidDateParam(from || undefined, 'from');
+    const toStartMs = assertValidDateParam(to || undefined, 'to');
+    const toMsInclusive = toStartMs !== null ? toStartMs + 86_399_999 : null;
+    if (fromMs !== null && toStartMs !== null && fromMs > toStartMs) {
+      throw new ApiHttpError(
+        400,
+        'INVALID_DATE_RANGE',
+        'Start date ("from") cannot be after end date ("to").',
+      );
+    }
+    return { fromMs, toMsInclusive };
+  }
+
+  function isIsoWithinBounds(
+    iso: string,
+    fromMs: number | null,
+    toMsInclusive: number | null,
+  ): boolean {
+    if (fromMs === null && toMsInclusive === null) return true;
+    if (!iso) return false;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return false;
+    if (fromMs !== null && ms < fromMs) return false;
+    if (toMsInclusive !== null && ms > toMsInclusive) return false;
+    return true;
+  }
+
+  router.get(
+    '/admin/finance/overview',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminFinanceOverviewQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid finance overview query parameters.');
+        }
+
+        const { fromMs, toMsInclusive } = parseOptionalDateBounds(parsed.data.from, parsed.data.to);
+        const [ordersScan, subPaymentsScan, ledgerScan, withdrawalsScan, refundsScan, usersScan] =
+          await Promise.all([
+            scanCollectionBounded(db, 'orders', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+            scanCollectionBounded(db, 'subscriptionPayments', caller.idToken, {
+              maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+            }),
+            scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+              maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+            }),
+            scanCollectionBounded(db, 'withdrawals', caller.idToken, {
+              maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+            }),
+            scanCollectionBounded(db, 'refunds', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+            scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          ]);
+
+        const truncatedSources: string[] = [];
+        if (ordersScan.truncated) truncatedSources.push('orders');
+        if (subPaymentsScan.truncated) truncatedSources.push('subscriptionPayments');
+        if (ledgerScan.truncated) truncatedSources.push('ledgerTransactions');
+        if (withdrawalsScan.truncated) truncatedSources.push('withdrawals');
+        if (refundsScan.truncated) truncatedSources.push('refunds');
+        if (usersScan.truncated) truncatedSources.push('users');
+
+        const overview = computeAdminFinanceOverview({
+          orders: ordersScan.rows,
+          subscriptionPayments: subPaymentsScan.rows,
+          ledgerTransactions: ledgerScan.rows,
+          withdrawals: withdrawalsScan.rows,
+          refunds: refundsScan.rows,
+          userMap: resolveAdminUserMap(usersScan.rows),
+          from: parsed.data.from || null,
+          to: parsed.data.to || null,
+          fromMs,
+          toMsInclusive,
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+          truncatedSources,
+        });
+
+        res.status(200).json(overview);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/finance/transactions',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminFinanceTransactionsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(
+            400,
+            'VALIDATION_ERROR',
+            'Invalid transactions directory query parameters.',
+          );
+        }
+
+        const { q, sourceType, status, from, to, cursor, limit } = parsed.data;
+        const { fromMs, toMsInclusive } = parseOptionalDateBounds(from, to);
+
+        const [ordersScan, subPaymentsScan, refundsScan, withdrawalsScan, ledgerScan, usersScan] =
+          await Promise.all([
+            sourceType === 'all' || sourceType === 'order'
+              ? scanCollectionBounded(db, 'orders', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP })
+              : Promise.resolve({ rows: [], truncated: false }),
+            sourceType === 'all' || sourceType === 'subscription_payment'
+              ? scanCollectionBounded(db, 'subscriptionPayments', caller.idToken, {
+                  maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+                })
+              : Promise.resolve({ rows: [], truncated: false }),
+            sourceType === 'all' || sourceType === 'refund'
+              ? scanCollectionBounded(db, 'refunds', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP })
+              : Promise.resolve({ rows: [], truncated: false }),
+            sourceType === 'all' || sourceType === 'withdrawal'
+              ? scanCollectionBounded(db, 'withdrawals', caller.idToken, {
+                  maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+                })
+              : Promise.resolve({ rows: [], truncated: false }),
+            sourceType === 'all' || sourceType === 'ledger_entry'
+              ? scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+                  maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+                })
+              : Promise.resolve({ rows: [], truncated: false }),
+            scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          ]);
+
+        const truncatedSources: string[] = [];
+        if (ordersScan.truncated) truncatedSources.push('orders');
+        if (subPaymentsScan.truncated) truncatedSources.push('subscriptionPayments');
+        if (refundsScan.truncated) truncatedSources.push('refunds');
+        if (withdrawalsScan.truncated) truncatedSources.push('withdrawals');
+        if (ledgerScan.truncated) truncatedSources.push('ledgerTransactions');
+        if (usersScan.truncated) truncatedSources.push('users');
+
+        const allRows = buildAdminFinanceTransactionRows({
+          orders: ordersScan.rows,
+          subscriptionPayments: subPaymentsScan.rows,
+          refunds: refundsScan.rows,
+          withdrawals: withdrawalsScan.rows,
+          ledgerTransactions: ledgerScan.rows,
+          userMap: resolveAdminUserMap(usersScan.rows),
+          sourceFilter: sourceType,
+        });
+
+        const needle = (q ?? '').toLowerCase();
+        const statusFilter = status.toLowerCase();
+        const filtered = allRows.filter((row) => {
+          if (statusFilter !== 'all' && row.status.toLowerCase() !== statusFilter) return false;
+          if (!isIsoWithinBounds(row.occurredAt, fromMs, toMsInclusive)) return false;
+          if (needle) {
+            const hay =
+              `${row.reference} ${row.id} ${row.transactionType} ${row.userDisplayName} ${row.userEmail} ${row.userId} ${row.orderId} ${row.withdrawalId}`.toLowerCase();
+            if (!hay.includes(needle)) return false;
+          }
+          return true;
+        });
+
+        const { page, nextCursor, totalMatched } = paginateAdminItems(filtered, cursor, limit);
+        res.status(200).json({
+          items: page,
+          nextCursor,
+          totalMatched,
+          pageSize: limit,
+          truncated: truncatedSources.length > 0,
+          truncatedSources,
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+          environment: 'sandbox',
+          readOnly: true,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/finance/transactions/:sourceType/:recordId',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const rawSource = String(req.params.sourceType ?? '');
+        const validSources: FinanceSourceType[] = [
+          'order',
+          'subscription_payment',
+          'refund',
+          'withdrawal',
+          'ledger_entry',
+        ];
+        if (!validSources.includes(rawSource as FinanceSourceType)) {
+          throw new ApiHttpError(400, 'INVALID_SOURCE_TYPE', 'Unsupported transaction source type.');
+        }
+        const sourceType = rawSource as FinanceSourceType;
+        const recordId = assertValidAdminUidParam(String(req.params.recordId ?? ''));
+
+        const collectionBySource: Record<FinanceSourceType, string> = {
+          order: 'orders',
+          subscription_payment: 'subscriptionPayments',
+          refund: 'refunds',
+          withdrawal: 'withdrawals',
+          ledger_entry: 'ledgerTransactions',
+        };
+        const doc = await db.getDoc(`${collectionBySource[sourceType]}/${recordId}`, caller.idToken);
+        if (!doc) {
+          throw new ApiHttpError(404, 'TRANSACTION_NOT_FOUND', 'Financial record not found.');
+        }
+
+        const usersScan = await scanCollectionBounded(db, 'users', caller.idToken, {
+          maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+        });
+        const userMap = resolveAdminUserMap(usersScan.rows);
+        const built = buildAdminFinanceTransactionRows({
+          orders: sourceType === 'order' ? [{ id: recordId, data: doc }] : [],
+          subscriptionPayments:
+            sourceType === 'subscription_payment' ? [{ id: recordId, data: doc }] : [],
+          refunds: sourceType === 'refund' ? [{ id: recordId, data: doc }] : [],
+          withdrawals: sourceType === 'withdrawal' ? [{ id: recordId, data: doc }] : [],
+          ledgerTransactions: sourceType === 'ledger_entry' ? [{ id: recordId, data: doc }] : [],
+          userMap,
+          sourceFilter: sourceType,
+        });
+        const transaction = built[0];
+
+        const relatedOrderId =
+          sourceType === 'order'
+            ? recordId
+            : typeof doc.orderId === 'string'
+              ? doc.orderId
+              : '';
+        const relatedWithdrawalId =
+          sourceType === 'withdrawal'
+            ? recordId
+            : typeof doc.withdrawalId === 'string'
+              ? doc.withdrawalId
+              : '';
+
+        const [orderLedgerScan, withdrawalLedgerScan] = await Promise.all([
+          relatedOrderId
+            ? scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+                filters: [{ field: 'orderId', op: 'EQUAL', value: relatedOrderId }],
+                maxDocs: 50,
+              }).catch(() => ({ rows: [], truncated: false }))
+            : Promise.resolve({ rows: [], truncated: false }),
+          relatedWithdrawalId
+            ? scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+                filters: [{ field: 'withdrawalId', op: 'EQUAL', value: relatedWithdrawalId }],
+                maxDocs: 50,
+              }).catch(() => ({ rows: [], truncated: false }))
+            : Promise.resolve({ rows: [], truncated: false }),
+        ]);
+
+        const ledgerMap = new Map<string, { id: string; data: Record<string, unknown> }>();
+        if (sourceType === 'ledger_entry') {
+          ledgerMap.set(recordId, { id: recordId, data: doc });
+        }
+        for (const r of orderLedgerScan.rows) ledgerMap.set(r.id, r);
+        for (const r of withdrawalLedgerScan.rows) ledgerMap.set(r.id, r);
+
+        const linkedLedgerTransactions = Array.from(ledgerMap.values())
+          .map((r) => ({
+            transactionId: typeof r.data.transactionId === 'string' ? r.data.transactionId : r.id,
+            category: typeof r.data.category === 'string' ? r.data.category : 'ledger_entry',
+            description: typeof r.data.description === 'string' ? r.data.description : '',
+            totalDebitKobo:
+              typeof r.data.totalDebitKobo === 'number' ? Math.trunc(r.data.totalDebitKobo) : 0,
+            totalCreditKobo:
+              typeof r.data.totalCreditKobo === 'number' ? Math.trunc(r.data.totalCreditKobo) : 0,
+            occurredAt:
+              typeof r.data.occurredAt === 'string'
+                ? r.data.occurredAt
+                : typeof r.data.createdAt === 'string'
+                  ? r.data.createdAt
+                  : '',
+            entries: parseLedgerEntries(r.data),
+          }))
+          .sort((a, b) => sortIsoDesc(a.occurredAt, b.occurredAt));
+
+        const linkedRecords: Array<{
+          sourceType: FinanceSourceType;
+          id: string;
+          reference: string;
+          status: string;
+          amountKobo: number;
+          occurredAt: string;
+        }> = [];
+        if (relatedOrderId && sourceType !== 'order') {
+          const orderDoc = await db.getDoc(`orders/${relatedOrderId}`, caller.idToken).catch(() => null);
+          if (orderDoc) {
+            linkedRecords.push({
+              sourceType: 'order',
+              id: relatedOrderId,
+              reference:
+                typeof orderDoc.orderId === 'string' ? orderDoc.orderId : relatedOrderId,
+              status:
+                typeof orderDoc.orderStatus === 'string' ? orderDoc.orderStatus : 'unknown',
+              amountKobo:
+                typeof orderDoc.totalAmountKobo === 'number'
+                  ? Math.trunc(orderDoc.totalAmountKobo)
+                  : 0,
+              occurredAt: typeof orderDoc.createdAt === 'string' ? orderDoc.createdAt : '',
+            });
+          }
+        }
+        if (relatedWithdrawalId && sourceType !== 'withdrawal') {
+          const wdDoc = await db
+            .getDoc(`withdrawals/${relatedWithdrawalId}`, caller.idToken)
+            .catch(() => null);
+          if (wdDoc) {
+            linkedRecords.push({
+              sourceType: 'withdrawal',
+              id: relatedWithdrawalId,
+              reference:
+                typeof wdDoc.withdrawalId === 'string'
+                  ? wdDoc.withdrawalId
+                  : relatedWithdrawalId,
+              status: typeof wdDoc.status === 'string' ? wdDoc.status : 'unknown',
+              amountKobo:
+                typeof wdDoc.grossAmountKobo === 'number'
+                  ? Math.trunc(wdDoc.grossAmountKobo)
+                  : 0,
+              occurredAt:
+                typeof wdDoc.requestedAt === 'string'
+                  ? wdDoc.requestedAt
+                  : typeof wdDoc.createdAt === 'string'
+                    ? wdDoc.createdAt
+                    : '',
+            });
+          }
+        }
+
+        // Build safe summary omitting secrets/proofs/idempotency keys/raw payout identifiers
+        const rawSummary: Record<string, string | number | boolean | null> = {
+          sourceCollection: collectionBySource[sourceType],
+          environment: 'sandbox',
+          currency: 'NGN',
+        };
+        if (sourceType === 'order') {
+          rawSummary.productName = typeof doc.productName === 'string' ? doc.productName : '';
+          rawSummary.category = typeof doc.category === 'string' ? doc.category : '';
+          rawSummary.orderStatus = typeof doc.orderStatus === 'string' ? doc.orderStatus : '';
+          rawSummary.paymentStatus = typeof doc.paymentStatus === 'string' ? doc.paymentStatus : '';
+          rawSummary.fulfilmentStatus =
+            typeof doc.fulfilmentStatus === 'string' ? doc.fulfilmentStatus : '';
+          rawSummary.totalCostKobo =
+            typeof doc.totalCostKobo === 'number' ? Math.trunc(doc.totalCostKobo) : 0;
+          rawSummary.storedFeeKobo =
+            typeof doc.feeKobo === 'number' ? Math.trunc(doc.feeKobo) : 0;
+          rawSummary.storedPlatformFeeRateBps =
+            typeof doc.platformFeeRateBps === 'number' ? Math.trunc(doc.platformFeeRateBps) : null;
+          rawSummary.resellerEarningsKobo =
+            typeof doc.resellerEarningsKobo === 'number'
+              ? Math.trunc(doc.resellerEarningsKobo)
+              : 0;
+        } else if (sourceType === 'subscription_payment') {
+          rawSummary.planId = typeof doc.planId === 'string' ? doc.planId : '';
+          rawSummary.billingPeriod =
+            typeof doc.billingPeriod === 'string' ? doc.billingPeriod : '';
+          rawSummary.channel = typeof doc.channel === 'string' ? doc.channel : '';
+          rawSummary.serverVerified = doc.serverVerified === true;
+          rawSummary.introPromoApplied = doc.introPromoApplied === true;
+          rawSummary.originalAmountKobo =
+            typeof doc.originalAmountKobo === 'number' ? Math.trunc(doc.originalAmountKobo) : 0;
+          rawSummary.discountAmountKobo =
+            typeof doc.discountAmountKobo === 'number' ? Math.trunc(doc.discountAmountKobo) : 0;
+        } else if (sourceType === 'withdrawal') {
+          rawSummary.bankName = typeof doc.bankName === 'string' ? doc.bankName : '';
+          rawSummary.maskedAccountHolderName = maskAccountHolderName(doc.accountHolderName);
+          rawSummary.maskedAccountNumber = maskPayoutAccountNumber(doc.maskedAccountNumber);
+          rawSummary.feeKobo = typeof doc.feeKobo === 'number' ? Math.trunc(doc.feeKobo) : 0;
+          rawSummary.netPayoutKobo =
+            typeof doc.netPayoutKobo === 'number' ? Math.trunc(doc.netPayoutKobo) : 0;
+          rawSummary.livePayoutExecuted = false;
+        } else if (sourceType === 'refund') {
+          rawSummary.refundReason = typeof doc.refundReason === 'string' ? doc.refundReason : '';
+          rawSummary.reviewedByAdminUid =
+            typeof doc.reviewedByAdminUid === 'string' ? doc.reviewedByAdminUid : '';
+          rawSummary.livePayoutExecuted = false;
+        } else {
+          rawSummary.category = typeof doc.category === 'string' ? doc.category : '';
+          rawSummary.monthKey = typeof doc.monthKey === 'string' ? doc.monthKey : '';
+          rawSummary.totalDebitKobo =
+            typeof doc.totalDebitKobo === 'number' ? Math.trunc(doc.totalDebitKobo) : 0;
+          rawSummary.totalCreditKobo =
+            typeof doc.totalCreditKobo === 'number' ? Math.trunc(doc.totalCreditKobo) : 0;
+          rawSummary.immutable = doc.immutable === true;
+        }
+
+        const feeSnapshotNote =
+          transaction.feeSnapshotMode === 'option_a_split'
+            ? 'Displays stored Option A platform fee and estimated Paystack gateway fee snapshots recorded at order creation.'
+            : transaction.feeSnapshotMode === 'legacy_single_fee'
+              ? 'Legacy historical order without separate platformFeeKobo/gatewayFeeKobo snapshots. Stored feeKobo is preserved as-is without recalculating current pricing.'
+              : transaction.feeSnapshotMode === 'ledger_posted'
+                ? 'Fees reflect immutable double-entry ledger postings.'
+                : 'No marketplace fee split applies directly to this record type.';
+
+        res.status(200).json({
+          environment: 'sandbox',
+          readOnly: true,
+          transaction,
+          rawSummary,
+          feeSnapshotNote,
+          linkedLedgerTransactions,
+          linkedRecords,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/finance/wallets',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminFinanceWalletsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid wallets directory query parameters.');
+        }
+
+        const { q, walletStatus, discrepancyOnly, cursor, limit } = parsed.data;
+        const [usersScan, storesScan, ledgerScan, ordersScan, withdrawalsScan] = await Promise.all([
+          scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'stores', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+          scanCollectionBounded(db, 'orders', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'withdrawals', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+        ]);
+
+        const truncatedSources: string[] = [];
+        if (usersScan.truncated) truncatedSources.push('users');
+        if (storesScan.truncated) truncatedSources.push('stores');
+        if (ledgerScan.truncated) truncatedSources.push('ledgerTransactions');
+        if (ordersScan.truncated) truncatedSources.push('orders');
+        if (withdrawalsScan.truncated) truncatedSources.push('withdrawals');
+
+        const allRows = buildAdminWalletRows({
+          users: usersScan.rows,
+          stores: storesScan.rows,
+          ledgerTransactions: ledgerScan.rows,
+          orders: ordersScan.rows,
+          withdrawals: withdrawalsScan.rows,
+        });
+
+        const needle = (q ?? '').toLowerCase();
+        const onlyDisc = discrepancyOnly === 'true';
+        const filtered = allRows.filter((row) => {
+          if (walletStatus !== 'all' && row.walletStatus !== walletStatus) return false;
+          if (onlyDisc && row.reconciliationErrorCount === 0 && row.reconciliationWarningCount === 0) {
+            return false;
+          }
+          if (needle) {
+            const hay = `${row.resellerId} ${row.ownerName} ${row.ownerEmail} ${row.storeName}`.toLowerCase();
+            if (!hay.includes(needle)) return false;
+          }
+          return true;
+        });
+
+        const { page, nextCursor, totalMatched } = paginateAdminItems(filtered, cursor, limit);
+        res.status(200).json({
+          items: page,
+          nextCursor,
+          totalMatched,
+          pageSize: limit,
+          truncated: truncatedSources.length > 0,
+          truncatedSources,
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+          environment: 'sandbox',
+          readOnly: true,
+          dataModelNote:
+            'No separate wallets collection exists in Firestore. Balances are derived strictly read-only from immutable ledgerTransactions and compared against orders and withdrawals.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/finance/wallets/:resellerId',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const resellerId = assertValidAdminUidParam(String(req.params.resellerId ?? ''));
+        const [userDoc, storeDoc, ledgerScan, ordersScan, withdrawalsScan] = await Promise.all([
+          db.getDoc(`users/${resellerId}`, caller.idToken).catch(() => null),
+          db.getDoc(`stores/${resellerId}`, caller.idToken).catch(() => null),
+          scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+            filters: [{ field: 'resellerId', op: 'EQUAL', value: resellerId }],
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+          scanCollectionBounded(db, 'orders', caller.idToken, {
+            filters: [{ field: 'resellerId', op: 'EQUAL', value: resellerId }],
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+          scanCollectionBounded(db, 'withdrawals', caller.idToken, {
+            filters: [{ field: 'resellerId', op: 'EQUAL', value: resellerId }],
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+        ]);
+
+        if (!userDoc && !storeDoc && ledgerScan.rows.length === 0 && withdrawalsScan.rows.length === 0) {
+          throw new ApiHttpError(404, 'WALLET_NOT_FOUND', 'Reseller wallet record not found.');
+        }
+
+        const truncatedSources: string[] = [];
+        if (ledgerScan.truncated) truncatedSources.push('ledgerTransactions');
+        if (ordersScan.truncated) truncatedSources.push('orders');
+        if (withdrawalsScan.truncated) truncatedSources.push('withdrawals');
+
+        const userRows = userDoc ? [{ id: resellerId, data: userDoc }] : [];
+        const storeRows = storeDoc ? [{ id: resellerId, data: storeDoc }] : [];
+        const userMap = resolveAdminUserMap(userRows);
+
+        const walletRows = buildAdminWalletRows({
+          users: userRows,
+          stores: storeRows,
+          ledgerTransactions: ledgerScan.rows,
+          orders: ordersScan.rows,
+          withdrawals: withdrawalsScan.rows,
+        });
+        const wallet = walletRows[0];
+
+        const ledgerRecords = ledgerScan.rows.map(toLedgerTransactionRecord);
+        const summary = computeWalletSummaryFromLedger(ledgerRecords);
+        const reconciliation = reconcileResellerLedger({
+          resellerId,
+          orders: ordersScan.rows.map((doc) => ({ orderId: doc.id, ...doc.data }) as OrderRecord),
+          transactions: ledgerRecords,
+          withdrawals: withdrawalsScan.rows.map((doc) => ({
+            withdrawalId:
+              typeof doc.data.withdrawalId === 'string' ? doc.data.withdrawalId : doc.id,
+            resellerId,
+            grossAmountKobo:
+              typeof doc.data.grossAmountKobo === 'number' ? Math.trunc(doc.data.grossAmountKobo) : 0,
+            feeKobo: typeof doc.data.feeKobo === 'number' ? Math.trunc(doc.data.feeKobo) : 0,
+            netPayoutKobo:
+              typeof doc.data.netPayoutKobo === 'number' ? Math.trunc(doc.data.netPayoutKobo) : 0,
+            status: typeof doc.data.status === 'string' ? doc.data.status : '',
+            reservationTransactionId:
+              typeof doc.data.reservationTransactionId === 'string'
+                ? doc.data.reservationTransactionId
+                : '',
+            releaseTransactionId:
+              typeof doc.data.releaseTransactionId === 'string'
+                ? doc.data.releaseTransactionId
+                : '',
+            completionTransactionId:
+              typeof doc.data.completionTransactionId === 'string'
+                ? doc.data.completionTransactionId
+                : '',
+          })),
+        });
+
+        const sortedLedger = ledgerRecords
+          .sort((a, b) => sortIsoDesc(a.occurredAt, b.occurredAt))
+          .slice(0, 100)
+          .map((tx) => ({
+            transactionId: tx.transactionId,
+            category: tx.category,
+            description: tx.description,
+            orderId: tx.orderId,
+            withdrawalId: tx.withdrawalId,
+            totalDebitKobo: tx.totalDebitKobo,
+            totalCreditKobo: tx.totalCreditKobo,
+            occurredAt: tx.occurredAt,
+            entries: tx.entries,
+          }));
+
+        const withdrawals = withdrawalsScan.rows
+          .map((doc) => sanitizeAdminWithdrawalRow(doc, userMap))
+          .sort((a, b) => sortIsoDesc(a.requestedAt, b.requestedAt));
+
+        res.status(200).json({
+          environment: 'sandbox',
+          readOnly: true,
+          wallet,
+          summary,
+          reconciliation,
+          ledgerTransactions: sortedLedger,
+          withdrawals,
+          truncatedSources,
+          dataModelNote:
+            'Informational read-only ledger comparison. Discrepancies are surfaced for review and never auto-corrected.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/finance/withdrawals',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminFinanceWithdrawalsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(
+            400,
+            'VALIDATION_ERROR',
+            'Invalid withdrawal directory query parameters.',
+          );
+        }
+
+        const { q, status, from, to, cursor, limit } = parsed.data;
+        const { fromMs, toMsInclusive } = parseOptionalDateBounds(from, to);
+
+        const [withdrawalsScan, usersScan] = await Promise.all([
+          scanCollectionBounded(db, 'withdrawals', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+          scanCollectionBounded(db, 'users', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+        ]);
+
+        const truncatedSources: string[] = [];
+        if (withdrawalsScan.truncated) truncatedSources.push('withdrawals');
+        if (usersScan.truncated) truncatedSources.push('users');
+
+        const userMap = resolveAdminUserMap(usersScan.rows);
+        const needle = (q ?? '').toLowerCase();
+
+        const filtered = withdrawalsScan.rows
+          .map((doc) => sanitizeAdminWithdrawalRow(doc, userMap))
+          .filter((row) => {
+            if (status !== 'all' && row.status !== status) return false;
+            if (!isIsoWithinBounds(row.requestedAt, fromMs, toMsInclusive)) return false;
+            if (needle) {
+              const hay =
+                `${row.withdrawalId} ${row.resellerId} ${row.resellerName} ${row.resellerEmail} ${row.bankName} ${row.reservationTransactionId}`.toLowerCase();
+              if (!hay.includes(needle)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => sortIsoDesc(a.requestedAt, b.requestedAt));
+
+        const { page, nextCursor, totalMatched } = paginateAdminItems(filtered, cursor, limit);
+        res.status(200).json({
+          items: page,
+          nextCursor,
+          totalMatched,
+          pageSize: limit,
+          truncated: truncatedSources.length > 0,
+          truncatedSources,
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+          environment: 'sandbox',
+          readOnly: true,
+          processingDateNote:
+            'The withdrawals schema does not record a dedicated processedAt timestamp. Processing date is displayed as unavailable until persisted by payout settlement.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/finance/withdrawals/:withdrawalId',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const withdrawalId = assertValidAdminUidParam(String(req.params.withdrawalId ?? ''));
+        const wdDoc = await db.getDoc(`withdrawals/${withdrawalId}`, caller.idToken);
+        if (!wdDoc) {
+          throw new ApiHttpError(404, 'WITHDRAWAL_NOT_FOUND', 'Withdrawal request not found.');
+        }
+
+        const resellerId = typeof wdDoc.resellerId === 'string' ? wdDoc.resellerId : '';
+        const bankAccountId = typeof wdDoc.bankAccountId === 'string' ? wdDoc.bankAccountId : '';
+
+        const [userDoc, bankDoc, ledgerScan] = await Promise.all([
+          resellerId ? db.getDoc(`users/${resellerId}`, caller.idToken).catch(() => null) : Promise.resolve(null),
+          bankAccountId
+            ? db.getDoc(`bankAccounts/${bankAccountId}`, caller.idToken).catch(() => null)
+            : Promise.resolve(null),
+          scanCollectionBounded(db, 'ledgerTransactions', caller.idToken, {
+            filters: [{ field: 'withdrawalId', op: 'EQUAL', value: withdrawalId }],
+            maxDocs: 50,
+          }).catch(() => ({ rows: [], truncated: false })),
+        ]);
+
+        const userMap = resolveAdminUserMap(userDoc ? [{ id: resellerId, data: userDoc }] : []);
+        const base = sanitizeAdminWithdrawalRow({ id: withdrawalId, data: wdDoc }, userMap);
+
+        res.status(200).json({
+          environment: 'sandbox',
+          readOnly: true,
+          withdrawal: {
+            ...base,
+            bankAccountId,
+            reviewedByAdminUid:
+              typeof wdDoc.reviewedByAdminUid === 'string' ? wdDoc.reviewedByAdminUid : '',
+            rejectionReason:
+              typeof wdDoc.rejectionReason === 'string' ? wdDoc.rejectionReason : '',
+            adminNote: typeof wdDoc.adminNote === 'string' ? wdDoc.adminNote : '',
+          },
+          linkedBankAccount: bankDoc
+            ? {
+                accountId: bankAccountId,
+                bankName: typeof bankDoc.bankName === 'string' ? bankDoc.bankName : '',
+                bankCode: typeof bankDoc.bankCode === 'string' ? bankDoc.bankCode : '',
+                maskedAccountHolderName: maskAccountHolderName(bankDoc.accountHolderName),
+                maskedAccountNumber: maskPayoutAccountNumber(bankDoc.maskedAccountNumber),
+                last4: typeof bankDoc.last4 === 'string' ? bankDoc.last4 : '',
+                verificationStatus:
+                  typeof bankDoc.verificationStatus === 'string'
+                    ? bankDoc.verificationStatus
+                    : 'sandbox_unverified',
+                isDefault: bankDoc.isDefault === true,
+              }
+            : null,
+          linkedLedgerTransactions: ledgerScan.rows
+            .map((r) => ({
+              transactionId:
+                typeof r.data.transactionId === 'string' ? r.data.transactionId : r.id,
+              category: typeof r.data.category === 'string' ? r.data.category : 'ledger_entry',
+              description: typeof r.data.description === 'string' ? r.data.description : '',
+              totalDebitKobo:
+                typeof r.data.totalDebitKobo === 'number' ? Math.trunc(r.data.totalDebitKobo) : 0,
+              totalCreditKobo:
+                typeof r.data.totalCreditKobo === 'number' ? Math.trunc(r.data.totalCreditKobo) : 0,
+              occurredAt:
+                typeof r.data.occurredAt === 'string'
+                  ? r.data.occurredAt
+                  : typeof r.data.createdAt === 'string'
+                    ? r.data.createdAt
+                    : '',
+              entries: parseLedgerEntries(r.data),
+            }))
+            .sort((a, b) => sortIsoDesc(a.occurredAt, b.occurredAt)),
+          processingDateNote:
+            'The withdrawals schema does not record a dedicated processedAt timestamp. Processing date is displayed as unavailable.',
+          maskingNote:
+            'Account holder name and account number are masked, and internal accountFingerprint / idempotencyKey fields are omitted.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // =========================================================================
+  // PHASE 4.6 — SUPER ADMIN CUSTOMER SUPPORT (READ-ONLY GAP & QUEUE OVERVIEW)
+  // No ticket collection exists yet; this endpoint does NOT create collections
+  // or alter Firestore rules. It returns current email intake metadata,
+  // unavailable ticket metrics (null), capability gaps, proposed schema, and
+  // read-only counts from separate existing queues (refunds & suppliers).
+  // =========================================================================
+
+  router.get(
+    '/admin/support/overview',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const [pendingRefundsScan, pendingSuppliersScan] = await Promise.all([
+          scanCollectionBounded(db, 'refunds', caller.idToken, {
+            filters: [{ field: 'refundStatus', op: 'EQUAL', value: 'requested' }],
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+          scanCollectionBounded(db, 'suppliers', caller.idToken, {
+            filters: [{ field: 'approvalStatus', op: 'EQUAL', value: 'pending_review' }],
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+        ]);
+
+        const overview = buildAdminSupportOverview({
+          pendingRefundsCount: pendingRefundsScan.rows.length,
+          pendingRefundsTruncated: pendingRefundsScan.truncated,
+          pendingSuppliersCount: pendingSuppliersScan.rows.length,
+          pendingSuppliersTruncated: pendingSuppliersScan.truncated,
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+        });
+
+        res.status(200).json(overview);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   // =========================================================================
   // M3 — PAYMENT INFRASTRUCTURE & SUBSCRIPTION MANAGEMENT (SANDBOX MODE ONLY)
@@ -1072,6 +2757,129 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           subscription,
           entitlements,
           introPromo: promoCtx.summary,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/subscriptions/cancel',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const parsed = cancelSubscriptionSchema.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          throw new ApiHttpError(
+            400,
+            'VALIDATION_ERROR',
+            parsed.error.issues[0]?.message || 'Invalid cancellation request payload.',
+          );
+        }
+
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        const existingSub = (await db.getDoc(
+          `subscriptions/${caller.uid}`,
+          caller.idToken,
+        )) as Partial<SubscriptionRecord> | null;
+
+        if (!existingSub) {
+          throw new ApiHttpError(
+            404,
+            'SUBSCRIPTION_NOT_FOUND',
+            'No subscription record was found for this account.',
+          );
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+
+        // Idempotent replay: already cancelled or renewal already scheduled to stop
+        if (existingSub.status === 'cancelled' || existingSub.cancelAtPeriodEnd === true) {
+          const entitlements = evaluateSubscriptionEntitlements(existingSub, nowMs);
+          res.status(200).json({
+            idempotent: true,
+            alreadyCancelled: true,
+            refundIssued: false,
+            sandboxMode: isSandboxPaymentMode(),
+            subscription: existingSub,
+            entitlements,
+            message:
+              entitlements.effectiveStatus === 'active'
+                ? 'Renewal is already cancelled. Existing paid access continues until the end of the current billing period.'
+                : 'Subscription is already cancelled. Historical billing and payment records remain preserved.',
+          });
+          return;
+        }
+
+        const expiresMs = existingSub.expiresAt ? Date.parse(existingSub.expiresAt) : 0;
+        const isExpired =
+          existingSub.status === 'expired' ||
+          (Number.isFinite(expiresMs) && expiresMs > 0 && nowMs > expiresMs);
+
+        if (existingSub.status !== 'active' || isExpired) {
+          throw new ApiHttpError(
+            409,
+            'SUBSCRIPTION_NOT_ACTIVE',
+            'Only an active unexpired subscription renewal can be cancelled.',
+          );
+        }
+
+        const cleanReason = parsed.data.reason?.trim() || 'User requested renewal cancellation';
+        const subUpdate: Record<string, unknown> = {
+          cancelAtPeriodEnd: true,
+          cancelledAt: nowIso,
+          cancellationReason: cleanReason,
+        };
+        const logId = generateAuditLogId(caller.uid.slice(0, 8), nowMs);
+
+        await db.commitWrites(
+          [
+            {
+              type: 'update',
+              docPath: `subscriptions/${caller.uid}`,
+              data: subUpdate,
+              updateFields: Object.keys(subUpdate),
+              serverTimestamps: ['updatedAt'],
+            },
+            {
+              type: 'create',
+              docPath: `auditLogs/${logId}`,
+              data: {
+                logId,
+                actorUid: caller.uid,
+                action: 'subscription_cancelled',
+                resourceType: 'subscription',
+                resourceId: caller.uid,
+                environment: 'sandbox',
+                summary: `Subscription renewal cancelled at period end (${existingSub.expiresAt ?? 'unknown expiry'}). No automatic refund issued.`,
+              },
+              serverTimestamps: ['createdAt', 'updatedAt'],
+            },
+          ],
+          caller.idToken,
+        );
+
+        const updatedSub = (await db.getDoc(
+          `subscriptions/${caller.uid}`,
+          caller.idToken,
+        )) as Partial<SubscriptionRecord> | null;
+        const finalSub = updatedSub ?? { ...existingSub, ...subUpdate };
+        const entitlements = evaluateSubscriptionEntitlements(finalSub, nowMs);
+
+        res.status(200).json({
+          idempotent: false,
+          alreadyCancelled: false,
+          refundIssued: false,
+          sandboxMode: isSandboxPaymentMode(),
+          subscription: finalSub,
+          entitlements,
+          message:
+            'Subscription renewal cancelled. No automatic refund is issued, and your existing paid access continues until the end of the current billing period.',
         });
       } catch (err) {
         next(err);
@@ -1269,7 +3077,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           });
         }
 
-        const logId = `log_${nowMs}_${caller.uid.slice(0, 8)}`;
+        const logId = generateAuditLogId(caller.uid.slice(0, 8), nowMs);
         const promoNote = pricing.introPromoApplied
           ? ` [Intro Promo ${pricing.introPromoCode}: ${pricing.discountAmountKobo} kobo off ${pricing.originalAmountKobo} kobo]`
           : '';
@@ -1506,6 +3314,9 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             introPromoApplied: isPromoPayment,
             introPromoCode: isPromoPayment ? INTRO_MONTHLY_PROMO_CODE : '',
             introPromoRedeemed: promoRedeemedNow,
+            cancelAtPeriodEnd: false,
+            cancelledAt: '',
+            cancellationReason: '',
             currency: 'NGN',
             startedAt,
             expiresAt: periodExpiresAt,
@@ -1530,6 +3341,9 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
               'introPromoApplied',
               'introPromoCode',
               'introPromoRedeemed',
+              'cancelAtPeriodEnd',
+              'cancelledAt',
+              'cancellationReason',
               'startedAt',
               'expiresAt',
             ];
@@ -1550,7 +3364,11 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             const currentSelected = Array.isArray(existingStore.selectedProductIds)
               ? existingStore.selectedProductIds.map(String)
               : [];
-            const eligibleIds = new Set(getEligibleProductsForPlan(planId).map((p) => p.id));
+            const eligibleIds = new Set(
+              getEligibleProductsForPlan(planId)
+                .filter((p) => !isCategoryDeferred(p.category))
+                .map((p) => p.id),
+            );
             const filteredSelected = currentSelected.filter((id) => eligibleIds.has(id));
             const storeUpdate: Record<string, unknown> = {
               intendedPlanId: planId,
@@ -1583,7 +3401,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           });
         }
 
-        const logId = `log_${nowMs}_${caller.uid.slice(0, 8)}`;
+        const logId = generateAuditLogId(caller.uid.slice(0, 8), nowMs);
         const verifyPromoNote =
           targetStatus === 'successful' && isPromoPayment
             ? ` (Intro Promo ${INTRO_MONTHLY_PROMO_CODE} redeemed; renewal at ${expectedPricing.renewalAmountKobo} kobo)`
@@ -1698,6 +3516,13 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         );
         if (!product) {
           throw new ApiHttpError(404, 'PRODUCT_NOT_FOUND', 'Catalog product does not exist.');
+        }
+        if (isCategoryDeferred(product.category)) {
+          throw new ApiHttpError(
+            403,
+            'CATEGORY_DEFERRED',
+            'This product is currently unavailable for sale.',
+          );
         }
 
         const rawSub = (await db.getDoc(
@@ -1836,32 +3661,37 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const tierFilter = typeof req.query.tier === 'string' ? req.query.tier.trim() : '';
         const searchQ = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
 
-        const filtered = catalog
-          .filter((item) => {
-            if (categoryFilter && categoryFilter !== 'All' && item.category !== categoryFilter) {
-              return false;
-            }
-            if (tierFilter === 'starter_and_pro' && item.subscriptionEligibility !== 'starter_and_pro') {
-              return false;
-            }
-            if (tierFilter === 'pro_only' && item.subscriptionEligibility !== 'pro_only') {
-              return false;
-            }
-            if (
-              searchQ &&
-              !item.name.toLowerCase().includes(searchQ) &&
-              !item.category.toLowerCase().includes(searchQ) &&
-              !item.supplierDisplayName.toLowerCase().includes(searchQ)
-            ) {
-              return false;
-            }
-            return true;
-          })
-          .map((item) => ({
-            ...item,
-            eligibleForCaller:
-              effectivePlan === 'pro' || item.subscriptionEligibility === 'starter_and_pro',
-          }));
+        const filtered = isCategoryDeferred(categoryFilter)
+          ? []
+          : catalog
+              .filter((item) => {
+                if (isCategoryDeferred(item.category)) {
+                  return false;
+                }
+                if (categoryFilter && categoryFilter !== 'All' && item.category !== categoryFilter) {
+                  return false;
+                }
+                if (tierFilter === 'starter_and_pro' && item.subscriptionEligibility !== 'starter_and_pro') {
+                  return false;
+                }
+                if (tierFilter === 'pro_only' && item.subscriptionEligibility !== 'pro_only') {
+                  return false;
+                }
+                if (
+                  searchQ &&
+                  !item.name.toLowerCase().includes(searchQ) &&
+                  !item.category.toLowerCase().includes(searchQ) &&
+                  !item.supplierDisplayName.toLowerCase().includes(searchQ)
+                ) {
+                  return false;
+                }
+                return true;
+              })
+              .map((item) => ({
+                ...item,
+                eligibleForCaller:
+                  effectivePlan === 'pro' || item.subscriptionEligibility === 'starter_and_pro',
+              }));
 
         res.status(200).json({
           effectivePlan,
@@ -1901,9 +3731,13 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const overrides =
           (storeDraft?.productPriceOverrides as Record<string, number> | undefined) ?? {};
 
+        const customerVisibleCatalog = catalog.filter(
+          (item) => !isCategoryDeferred(item.category),
+        );
+
         const recommendations = buildProductAssistantRecommendations({
           planId,
-          catalog,
+          catalog: customerVisibleCatalog,
           markupPercent,
           priceOverrides: overrides,
         });
@@ -1976,7 +3810,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         };
 
         const activityId = `supact_${nowMs}_${caller.uid.slice(0, 8)}`;
-        const logId = `log_${nowMs}_${caller.uid.slice(0, 8)}`;
+        const logId = generateAuditLogId(caller.uid.slice(0, 8), nowMs);
 
         await db.commitWrites(
           [
@@ -2140,7 +3974,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         };
 
         const activityId = `supact_${nowMs}_${caller.uid.slice(0, 8)}`;
-        const logId = `log_${nowMs}_${caller.uid.slice(0, 8)}`;
+        const logId = generateAuditLogId(caller.uid.slice(0, 8), nowMs);
 
         await db.commitWrites(
           [
@@ -2207,6 +4041,784 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         res.status(200).json({
           suppliers: suppliers.map((r) => ({ supplierId: r.id, ...r.data })),
           products: products.map((r) => ({ productId: r.id, ...r.data })),
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // =========================================================================
+  // Phase 4.4 — Supplier, Product & Virtual Number Offerings Governance
+  // =========================================================================
+
+  const adminSuppliersQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    status: z.enum(['all', 'pending_review', 'approved', 'rejected', 'suspended']).default('all'),
+    barrierOnly: z.enum(['true', 'false']).optional(),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminProductsQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    category: z.string().trim().max(80).optional(),
+    supplierId: z.string().trim().max(128).optional(),
+    status: z.enum(['all', 'pending_approval', 'active', 'draft', 'rejected']).default('all'),
+    sellability: z.enum(['all', 'sellable', 'unavailable']).default('all'),
+    source: z.enum(['all', 'firestore', 'demo_catalog']).default('all'),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const adminOfferingsQuerySchema = z.object({
+    q: z.string().trim().max(120).optional(),
+    status: z.enum(['all', 'pending_approval', 'active', 'rejected']).default('all'),
+    availabilityStatus: z
+      .enum([
+        'all',
+        'available',
+        'temporarily_unavailable',
+        'unsupported',
+        'supplier_integration_pending',
+      ])
+      .default('all'),
+    cursor: z.string().trim().max(128).optional(),
+    limit: z.coerce.number().int().min(1).max(ADMIN_PAGE_SIZE_MAX).default(ADMIN_PAGE_SIZE_DEFAULT),
+  });
+
+  const buildAdminProductRowFromRaw = (
+    productId: string,
+    d: Record<string, unknown>,
+    source: AdminProductSource,
+    supplierMap: Map<string, Record<string, unknown>>,
+    barrierMap: Map<string, Record<string, unknown>>,
+  ): AdminProductRow => {
+    const supplierId = typeof d.supplierId === 'string' ? d.supplierId : '';
+    const supplierDoc = supplierId ? supplierMap.get(supplierId) : undefined;
+    const barrierDoc = supplierId ? barrierMap.get(supplierId) : undefined;
+    const isDemoData = source === 'demo_catalog' || d.isDemoData === true;
+    const rawSupplierStatus =
+      source === 'demo_catalog'
+        ? 'demo'
+        : supplierDoc && typeof supplierDoc.approvalStatus === 'string'
+          ? (supplierDoc.approvalStatus as AdminProductRow['owningSupplierStatus'])
+          : 'missing';
+    const suspensionBarrierActive = Boolean(barrierDoc && barrierDoc.suspended !== false);
+
+    const category = typeof d.category === 'string' ? d.category : '';
+    const rawStatus = typeof d.status === 'string' ? d.status : 'draft';
+    const status =
+      rawStatus === 'pending_approval' ||
+      rawStatus === 'active' ||
+      rawStatus === 'rejected' ||
+      rawStatus === 'draft'
+        ? rawStatus
+        : 'draft';
+    const rawAvail = typeof d.availability === 'string' ? d.availability : 'in_stock';
+    const availability =
+      rawAvail === 'in_stock' || rawAvail === 'low_stock' || rawAvail === 'out_of_stock'
+        ? rawAvail
+        : 'in_stock';
+    const rawEligibility =
+      typeof d.subscriptionEligibility === 'string' ? d.subscriptionEligibility : 'pro_only';
+    const subscriptionEligibility =
+      rawEligibility === 'starter_and_pro' ? 'starter_and_pro' : 'pro_only';
+    const rawFulfilment =
+      typeof d.fulfilmentMethod === 'string' ? d.fulfilmentMethod : 'instant_digital';
+    const fulfilmentMethod =
+      rawFulfilment === 'instant_digital' ||
+      rawFulfilment === 'qr_activation' ||
+      rawFulfilment === 'partner_seat' ||
+      rawFulfilment === 'api_allocation'
+        ? rawFulfilment
+        : 'instant_digital';
+
+    const sellability = evaluateAdminProductSellability({
+      category,
+      status,
+      availability,
+      isDemoData,
+      source,
+      owningSupplierStatus: rawSupplierStatus,
+      suspensionBarrierActive,
+    });
+
+    const supplierDisplayName =
+      (typeof d.supplierDisplayName === 'string' && d.supplierDisplayName) ||
+      (supplierDoc && typeof supplierDoc.businessName === 'string' && supplierDoc.businessName) ||
+      (source === 'demo_catalog' ? 'Demo Reference Supplier' : supplierId || 'Unknown supplier');
+
+    return {
+      productId,
+      name: typeof d.name === 'string' ? d.name : productId,
+      description: typeof d.description === 'string' ? d.description : '',
+      category,
+      imageUrl: typeof d.imageUrl === 'string' ? d.imageUrl : '',
+      supplierId,
+      supplierDisplayName,
+      owningSupplierStatus: rawSupplierStatus,
+      suspensionBarrierActive,
+      supplierCostKobo:
+        typeof d.supplierCostKobo === 'number' && Number.isFinite(d.supplierCostKobo)
+          ? Math.trunc(d.supplierCostKobo)
+          : 0,
+      suggestedSellingPriceKobo:
+        typeof d.suggestedSellingPriceKobo === 'number' &&
+        Number.isFinite(d.suggestedSellingPriceKobo)
+          ? Math.trunc(d.suggestedSellingPriceKobo)
+          : 0,
+      platformFeeRateBps:
+        typeof d.platformFeeRateBps === 'number' && Number.isFinite(d.platformFeeRateBps)
+          ? Math.trunc(d.platformFeeRateBps)
+          : DEFAULT_PLATFORM_FEE_BPS,
+      availability,
+      subscriptionEligibility,
+      fulfilmentMethod,
+      estimatedFulfilmentTime:
+        typeof d.estimatedFulfilmentTime === 'string' ? d.estimatedFulfilmentTime : '',
+      status,
+      isDemoData,
+      source,
+      deferredCategory: sellability.deferredCategory,
+      sellable: sellability.sellable,
+      unavailableReasons: sellability.unavailableReasons,
+      reviewNotes: typeof d.reviewNotes === 'string' ? d.reviewNotes : '',
+      reviewedByAdminUid: typeof d.reviewedByAdminUid === 'string' ? d.reviewedByAdminUid : '',
+      createdAt: typeof d.createdAt === 'string' ? d.createdAt : '',
+      updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : '',
+    };
+  };
+
+  router.get(
+    '/admin/suppliers',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminSuppliersQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid supplier query parameters.');
+        }
+
+        const { q, status, barrierOnly, cursor, limit } = parsed.data;
+        const [suppliersScan, productsScan, barriersScan] = await Promise.all([
+          scanCollectionBounded(db, 'suppliers', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'products', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'suspendedSuppliers', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }).catch(() => ({ rows: [], truncated: false })),
+        ]);
+
+        const truncatedSources: string[] = [];
+        if (suppliersScan.truncated) truncatedSources.push('suppliers');
+        if (productsScan.truncated) truncatedSources.push('products');
+        if (barriersScan.truncated) truncatedSources.push('suspendedSuppliers');
+
+        const barrierMap = new Map<string, Record<string, unknown>>();
+        for (const b of barriersScan.rows) {
+          barrierMap.set(b.id, b.data);
+        }
+
+        const countsBySupplier = new Map<
+          string,
+          { submitted: number; active: number; pending: number; draft: number }
+        >();
+        for (const p of productsScan.rows) {
+          const sid = typeof p.data.supplierId === 'string' ? p.data.supplierId : '';
+          if (!sid) continue;
+          const cur = countsBySupplier.get(sid) ?? {
+            submitted: 0,
+            active: 0,
+            pending: 0,
+            draft: 0,
+          };
+          cur.submitted += 1;
+          if (p.data.status === 'active') cur.active += 1;
+          else if (p.data.status === 'pending_approval') cur.pending += 1;
+          else if (p.data.status === 'draft') cur.draft += 1;
+          countsBySupplier.set(sid, cur);
+        }
+
+        const needle = (q ?? '').toLowerCase();
+        const items: AdminSupplierRow[] = suppliersScan.rows
+          .map((row) => {
+            const d = row.data;
+            const supplierId =
+              typeof d.supplierId === 'string' && d.supplierId ? d.supplierId : row.id;
+            const barrier = barrierMap.get(supplierId);
+            const barrierActive = Boolean(barrier && barrier.suspended !== false);
+            const counts = countsBySupplier.get(supplierId) ?? {
+              submitted: 0,
+              active: 0,
+              pending: 0,
+              draft: 0,
+            };
+            const rawStatus = typeof d.approvalStatus === 'string' ? d.approvalStatus : 'pending_review';
+            const approvalStatus: AdminSupplierRow['approvalStatus'] =
+              rawStatus === 'approved' ||
+              rawStatus === 'rejected' ||
+              rawStatus === 'suspended' ||
+              rawStatus === 'pending_review'
+                ? rawStatus
+                : 'pending_review';
+
+            return {
+              supplierId,
+              ownerUid: typeof d.ownerUid === 'string' ? d.ownerUid : supplierId,
+              businessName: typeof d.businessName === 'string' ? d.businessName : supplierId,
+              contactEmail: typeof d.contactEmail === 'string' ? d.contactEmail : '',
+              contactPhone: typeof d.contactPhone === 'string' ? d.contactPhone : '',
+              categoriesSupported: Array.isArray(d.categoriesSupported)
+                ? d.categoriesSupported.filter((c): c is string => typeof c === 'string')
+                : [],
+              complianceAttestationAccepted: d.complianceAttestationAccepted === true,
+              approvalStatus,
+              reviewedByAdminUid:
+                typeof d.reviewedByAdminUid === 'string' ? d.reviewedByAdminUid : '',
+              reviewNotes: typeof d.reviewNotes === 'string' ? d.reviewNotes : '',
+              suspensionBarrierActive: barrierActive,
+              suspensionBarrierReason:
+                barrier && typeof barrier.reason === 'string' ? barrier.reason : '',
+              suspensionOperationId:
+                barrier && typeof barrier.operationId === 'string' ? barrier.operationId : '',
+              submittedProductCount: counts.submitted,
+              activeProductCount: counts.active,
+              pendingProductCount: counts.pending,
+              draftProductCount: counts.draft,
+              createdAt: typeof d.createdAt === 'string' ? d.createdAt : '',
+              updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : '',
+            };
+          })
+          .filter((item) => {
+            if (status !== 'all' && item.approvalStatus !== status) return false;
+            if (barrierOnly === 'true' && !item.suspensionBarrierActive) return false;
+            if (needle) {
+              const hay = `${item.businessName} ${item.supplierId} ${item.contactEmail} ${item.categoriesSupported.join(' ')}`.toLowerCase();
+              if (!hay.includes(needle)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const ta = a.updatedAt ? Date.parse(a.updatedAt) : a.createdAt ? Date.parse(a.createdAt) : 0;
+            const tb = b.updatedAt ? Date.parse(b.updatedAt) : b.createdAt ? Date.parse(b.createdAt) : 0;
+            if (tb !== ta) return tb - ta;
+            return a.supplierId.localeCompare(b.supplierId);
+          });
+
+        const { page, nextCursor, totalMatched } = paginateAdminItems(items, cursor, limit);
+
+        res.status(200).json({
+          items: page,
+          nextCursor,
+          totalMatched,
+          pageSize: limit,
+          truncated: truncatedSources.length > 0,
+          truncatedSources,
+          environment: 'sandbox',
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/suppliers/:supplierId',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const supplierId = assertValidAdminUidParam(String(req.params.supplierId ?? ''));
+        const [supplierDoc, barrierDoc, productsScan, activityScan] = await Promise.all([
+          db.getDoc(`suppliers/${supplierId}`, caller.idToken),
+          db.getDoc(`suspendedSuppliers/${supplierId}`, caller.idToken).catch(() => null),
+          scanCollectionBounded(db, 'products', caller.idToken, {
+            filters: [{ field: 'supplierId', op: 'EQUAL', value: supplierId }],
+            maxDocs: 200,
+          }).catch(() => ({ rows: [], truncated: false })),
+          scanCollectionBounded(db, 'supplierActivity', caller.idToken, {
+            filters: [{ field: 'supplierId', op: 'EQUAL', value: supplierId }],
+            maxDocs: 100,
+          }).catch(() => ({ rows: [], truncated: false })),
+        ]);
+
+        if (!supplierDoc) {
+          throw new ApiHttpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier record not found.');
+        }
+
+        const truncatedSources: string[] = [];
+        if (productsScan.truncated) truncatedSources.push('products');
+        if (activityScan.truncated) truncatedSources.push('supplierActivity');
+
+        const barrierActive = Boolean(barrierDoc && barrierDoc.suspended !== false);
+        const supplierMap = new Map<string, Record<string, unknown>>([[supplierId, supplierDoc]]);
+        const barrierMap = new Map<string, Record<string, unknown>>();
+        if (barrierDoc) barrierMap.set(supplierId, barrierDoc);
+
+        const submittedProducts = productsScan.rows
+          .map((row) =>
+            buildAdminProductRowFromRaw(row.id, row.data, 'firestore', supplierMap, barrierMap),
+          )
+          .sort((a, b) => {
+            const ta = a.updatedAt ? Date.parse(a.updatedAt) : a.createdAt ? Date.parse(a.createdAt) : 0;
+            const tb = b.updatedAt ? Date.parse(b.updatedAt) : b.createdAt ? Date.parse(b.createdAt) : 0;
+            return tb - ta;
+          });
+
+        const activityHistory: AdminSupplierActivityItem[] = activityScan.rows
+          .map((row) => ({
+            activityId:
+              typeof row.data.activityId === 'string' && row.data.activityId
+                ? row.data.activityId
+                : row.id,
+            supplierId,
+            actorUid: typeof row.data.actorUid === 'string' ? row.data.actorUid : '',
+            action: typeof row.data.action === 'string' ? row.data.action : '',
+            summary: typeof row.data.summary === 'string' ? row.data.summary : '',
+            createdAt: typeof row.data.createdAt === 'string' ? row.data.createdAt : '',
+          }))
+          .sort((a, b) => {
+            const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+            const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+            return tb - ta;
+          });
+
+        const rawStatus =
+          typeof supplierDoc.approvalStatus === 'string'
+            ? supplierDoc.approvalStatus
+            : 'pending_review';
+        const approvalStatus =
+          rawStatus === 'approved' ||
+          rawStatus === 'rejected' ||
+          rawStatus === 'suspended' ||
+          rawStatus === 'pending_review'
+            ? rawStatus
+            : 'pending_review';
+
+        const supplier: AdminSupplierRow = {
+          supplierId,
+          ownerUid: typeof supplierDoc.ownerUid === 'string' ? supplierDoc.ownerUid : supplierId,
+          businessName:
+            typeof supplierDoc.businessName === 'string' ? supplierDoc.businessName : supplierId,
+          contactEmail:
+            typeof supplierDoc.contactEmail === 'string' ? supplierDoc.contactEmail : '',
+          contactPhone:
+            typeof supplierDoc.contactPhone === 'string' ? supplierDoc.contactPhone : '',
+          categoriesSupported: Array.isArray(supplierDoc.categoriesSupported)
+            ? supplierDoc.categoriesSupported.filter((c): c is string => typeof c === 'string')
+            : [],
+          complianceAttestationAccepted: supplierDoc.complianceAttestationAccepted === true,
+          approvalStatus,
+          reviewedByAdminUid:
+            typeof supplierDoc.reviewedByAdminUid === 'string'
+              ? supplierDoc.reviewedByAdminUid
+              : '',
+          reviewNotes: typeof supplierDoc.reviewNotes === 'string' ? supplierDoc.reviewNotes : '',
+          suspensionBarrierActive: barrierActive,
+          suspensionBarrierReason:
+            barrierDoc && typeof barrierDoc.reason === 'string' ? barrierDoc.reason : '',
+          suspensionOperationId:
+            barrierDoc && typeof barrierDoc.operationId === 'string' ? barrierDoc.operationId : '',
+          submittedProductCount: submittedProducts.length,
+          activeProductCount: submittedProducts.filter((p) => p.status === 'active').length,
+          pendingProductCount: submittedProducts.filter((p) => p.status === 'pending_approval')
+            .length,
+          draftProductCount: submittedProducts.filter((p) => p.status === 'draft').length,
+          createdAt: typeof supplierDoc.createdAt === 'string' ? supplierDoc.createdAt : '',
+          updatedAt: typeof supplierDoc.updatedAt === 'string' ? supplierDoc.updatedAt : '',
+        };
+
+        res.status(200).json({
+          environment: 'sandbox',
+          supplier,
+          suspensionBarrier: barrierDoc
+            ? {
+                active: barrierActive,
+                suspendedAt:
+                  typeof barrierDoc.suspendedAt === 'string'
+                    ? barrierDoc.suspendedAt
+                    : typeof barrierDoc.updatedAt === 'string'
+                      ? barrierDoc.updatedAt
+                      : '',
+                reason: typeof barrierDoc.reason === 'string' ? barrierDoc.reason : '',
+                operationId:
+                  typeof barrierDoc.operationId === 'string' ? barrierDoc.operationId : '',
+                deactivationComplete:
+                  typeof barrierDoc.deactivationComplete === 'boolean'
+                    ? barrierDoc.deactivationComplete
+                    : null,
+              }
+            : null,
+          submittedProducts,
+          activityHistory,
+          truncatedSources,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/products',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminProductsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(400, 'VALIDATION_ERROR', 'Invalid product query parameters.');
+        }
+
+        const { q, category, supplierId, status, sellability, source, cursor, limit } = parsed.data;
+        const [productsScan, suppliersScan, barriersScan] = await Promise.all([
+          scanCollectionBounded(db, 'products', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'suppliers', caller.idToken, { maxDocs: ADMIN_DEFAULT_SCAN_CAP }),
+          scanCollectionBounded(db, 'suspendedSuppliers', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }).catch(() => ({ rows: [], truncated: false })),
+        ]);
+
+        const truncatedSources: string[] = [];
+        if (productsScan.truncated) truncatedSources.push('products');
+        if (suppliersScan.truncated) truncatedSources.push('suppliers');
+        if (barriersScan.truncated) truncatedSources.push('suspendedSuppliers');
+
+        const supplierMap = new Map<string, Record<string, unknown>>();
+        for (const s of suppliersScan.rows) {
+          supplierMap.set(s.id, s.data);
+        }
+        const barrierMap = new Map<string, Record<string, unknown>>();
+        for (const b of barriersScan.rows) {
+          barrierMap.set(b.id, b.data);
+        }
+
+        const firestoreRows = productsScan.rows.map((r) =>
+          buildAdminProductRowFromRaw(r.id, r.data, 'firestore', supplierMap, barrierMap),
+        );
+        const firestoreIds = new Set(firestoreRows.map((r) => r.productId));
+
+        // Include canonical demo reference products (including deferred prod-03) clearly labelled as demo data
+        // so admins can inspect historical/deferred catalog visibility without exposing them to customers.
+        const demoRows = CANONICAL_DEMO_PRODUCTS.filter((p) => !firestoreIds.has(p.productId)).map(
+          (p) =>
+            buildAdminProductRowFromRaw(
+              p.productId,
+              p as unknown as Record<string, unknown>,
+              'demo_catalog',
+              supplierMap,
+              barrierMap,
+            ),
+        );
+
+        const allRows = [...firestoreRows, ...demoRows];
+
+        const categoriesSet = new Set<string>();
+        const supplierFacetMap = new Map<string, string>();
+        for (const r of allRows) {
+          if (r.category) categoriesSet.add(r.category);
+          if (r.supplierId) supplierFacetMap.set(r.supplierId, r.supplierDisplayName);
+        }
+
+        const needle = (q ?? '').toLowerCase();
+        const catFilter = (category ?? '').trim().toLowerCase();
+        const filtered = allRows
+          .filter((row) => {
+            if (source !== 'all' && row.source !== source) return false;
+            if (status !== 'all' && row.status !== status) return false;
+            if (supplierId && supplierId !== 'all' && row.supplierId !== supplierId) return false;
+            if (catFilter && catFilter !== 'all' && row.category.toLowerCase() !== catFilter) {
+              return false;
+            }
+            if (sellability === 'sellable' && !row.sellable) return false;
+            if (sellability === 'unavailable' && row.sellable) return false;
+            if (needle) {
+              const hay = `${row.name} ${row.productId} ${row.category} ${row.supplierDisplayName}`.toLowerCase();
+              if (!hay.includes(needle)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            // Surface Firestore pending_approval items first, then deferred/active, then demo items
+            if (a.source !== b.source) return a.source === 'firestore' ? -1 : 1;
+            const ta = a.updatedAt ? Date.parse(a.updatedAt) : a.createdAt ? Date.parse(a.createdAt) : 0;
+            const tb = b.updatedAt ? Date.parse(b.updatedAt) : b.createdAt ? Date.parse(b.createdAt) : 0;
+            if (tb !== ta) return tb - ta;
+            return a.productId.localeCompare(b.productId);
+          });
+
+        const { page, nextCursor, totalMatched } = paginateAdminItems(filtered, cursor, limit);
+
+        res.status(200).json({
+          items: page,
+          nextCursor,
+          totalMatched,
+          pageSize: limit,
+          truncated: truncatedSources.length > 0,
+          truncatedSources,
+          environment: 'sandbox',
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+          facets: {
+            categories: Array.from(categoriesSet).sort((a, b) => a.localeCompare(b)),
+            suppliers: Array.from(supplierFacetMap.entries())
+              .map(([sid, displayName]) => ({ supplierId: sid, displayName }))
+              .sort((a, b) => a.displayName.localeCompare(b.displayName)),
+          },
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/products/:productId',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const productId = assertValidAdminUidParam(String(req.params.productId ?? ''));
+        const firestoreDoc = await db.getDoc(`products/${productId}`, caller.idToken);
+
+        let source: AdminProductSource = 'firestore';
+        let rawData: Record<string, unknown> | null = firestoreDoc;
+
+        if (!rawData) {
+          const demoMatch = CANONICAL_DEMO_PRODUCTS.find((p) => p.productId === productId);
+          if (!demoMatch) {
+            throw new ApiHttpError(404, 'PRODUCT_NOT_FOUND', 'Product record not found.');
+          }
+          source = 'demo_catalog';
+          rawData = demoMatch as unknown as Record<string, unknown>;
+        }
+
+        const ownerId = typeof rawData.supplierId === 'string' ? rawData.supplierId : '';
+        const [ownerDoc, barrierDoc, auditScan] = await Promise.all([
+          source === 'firestore' && ownerId
+            ? db.getDoc(`suppliers/${ownerId}`, caller.idToken).catch(() => null)
+            : Promise.resolve(null),
+          source === 'firestore' && ownerId
+            ? db.getDoc(`suspendedSuppliers/${ownerId}`, caller.idToken).catch(() => null)
+            : Promise.resolve(null),
+          scanCollectionBounded(db, 'auditLogs', caller.idToken, {
+            filters: [{ field: 'resourceId', op: 'EQUAL', value: productId }],
+            maxDocs: 20,
+          }).catch(() => ({ rows: [], truncated: false })),
+        ]);
+
+        const supplierMap = new Map<string, Record<string, unknown>>();
+        if (ownerDoc && ownerId) supplierMap.set(ownerId, ownerDoc);
+        const barrierMap = new Map<string, Record<string, unknown>>();
+        if (barrierDoc && ownerId) barrierMap.set(ownerId, barrierDoc);
+
+        const product = buildAdminProductRowFromRaw(
+          productId,
+          rawData,
+          source,
+          supplierMap,
+          barrierMap,
+        );
+
+        let canApprove = false;
+        let canReject = false;
+        let approvalBlockReason = '';
+
+        if (source === 'demo_catalog') {
+          approvalBlockReason =
+            'Demo reference record is read-only and cannot be moderated as a Firestore supplier listing.';
+        } else if (product.deferredCategory) {
+          canReject = product.status !== 'rejected';
+          approvalBlockReason =
+            'Category is currently deferred and unavailable for sale. Activation is blocked server-side.';
+        } else if (product.suspensionBarrierActive || product.owningSupplierStatus !== 'approved') {
+          canReject = product.status !== 'rejected';
+          approvalBlockReason = `Cannot activate while owning supplier status is "${product.owningSupplierStatus}".`;
+        } else {
+          canApprove = product.status !== 'active';
+          canReject = product.status !== 'rejected';
+        }
+
+        const auditHistory = auditScan.rows
+          .map(sanitizeAdminActivityLog)
+          .sort((a, b) => {
+            const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
+            const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
+            return tb - ta;
+          });
+
+        res.status(200).json({
+          environment: 'sandbox',
+          product,
+          owningSupplier:
+            ownerDoc && ownerId
+              ? {
+                  supplierId: ownerId,
+                  businessName:
+                    typeof ownerDoc.businessName === 'string' ? ownerDoc.businessName : ownerId,
+                  approvalStatus:
+                    (typeof ownerDoc.approvalStatus === 'string'
+                      ? ownerDoc.approvalStatus
+                      : 'pending_review') as AdminSupplierRow['approvalStatus'],
+                  suspensionBarrierActive: Boolean(barrierDoc && barrierDoc.suspended !== false),
+                }
+              : null,
+          auditHistory,
+          canApprove,
+          canReject,
+          approvalBlockReason,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  // Read-only review view for actual Firestore virtualNumberOfferings documents.
+  // Intentionally separates reference directory countries from real supplier offerings.
+  router.get(
+    '/admin/virtual-number-offerings',
+    authRateLimiter,
+    requireAuth,
+    requireVerifiedEmail,
+    async (req, res, next) => {
+      try {
+        const caller = req.firebaseAuth!;
+        const db = getFirestore();
+        await assertAdmin(caller, db);
+
+        const parsed = adminOfferingsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          throw new ApiHttpError(
+            400,
+            'VALIDATION_ERROR',
+            'Invalid virtual number offerings query parameters.',
+          );
+        }
+
+        const { q, status, availabilityStatus, cursor, limit } = parsed.data;
+        const [offeringsScan, suppliersScan] = await Promise.all([
+          scanCollectionBounded(db, 'virtualNumberOfferings', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+          scanCollectionBounded(db, 'suppliers', caller.idToken, {
+            maxDocs: ADMIN_DEFAULT_SCAN_CAP,
+          }),
+        ]);
+
+        const truncatedSources: string[] = [];
+        if (offeringsScan.truncated) truncatedSources.push('virtualNumberOfferings');
+        if (suppliersScan.truncated) truncatedSources.push('suppliers');
+
+        const supplierNameMap = new Map<string, string>();
+        for (const s of suppliersScan.rows) {
+          if (typeof s.data.businessName === 'string' && s.data.businessName) {
+            supplierNameMap.set(s.id, s.data.businessName);
+          }
+        }
+
+        const needle = (q ?? '').toLowerCase();
+        const items: AdminVirtualNumberOfferingRow[] = offeringsScan.rows
+          .map((row) => {
+            const d = row.data;
+            const supplierId = typeof d.supplierId === 'string' ? d.supplierId : '';
+            return {
+              offeringId:
+                typeof d.offeringId === 'string' && d.offeringId ? d.offeringId : row.id,
+              supplierId,
+              supplierDisplayName: supplierNameMap.get(supplierId) ?? (supplierId || 'Unknown supplier'),
+              isoCode: typeof d.isoCode === 'string' ? d.isoCode : '',
+              countryName: typeof d.countryName === 'string' ? d.countryName : '',
+              serviceCode: typeof d.serviceCode === 'string' ? d.serviceCode : '',
+              numberType: typeof d.numberType === 'string' ? d.numberType : '',
+              availabilityStatus:
+                typeof d.availabilityStatus === 'string'
+                  ? d.availabilityStatus
+                  : 'supplier_integration_pending',
+              supplierCostKobo:
+                typeof d.supplierCostKobo === 'number' && Number.isFinite(d.supplierCostKobo)
+                  ? Math.trunc(d.supplierCostKobo)
+                  : 0,
+              suggestedSellingPriceKobo:
+                typeof d.suggestedSellingPriceKobo === 'number' &&
+                Number.isFinite(d.suggestedSellingPriceKobo)
+                  ? Math.trunc(d.suggestedSellingPriceKobo)
+                  : 0,
+              estimatedFulfilmentTime:
+                typeof d.estimatedFulfilmentTime === 'string' ? d.estimatedFulfilmentTime : '',
+              isDemoData: d.isDemoData === true,
+              status: typeof d.status === 'string' ? d.status : 'pending_approval',
+              createdAt: typeof d.createdAt === 'string' ? d.createdAt : '',
+              updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : '',
+            };
+          })
+          .filter((item) => {
+            if (status !== 'all' && item.status !== status) return false;
+            if (availabilityStatus !== 'all' && item.availabilityStatus !== availabilityStatus) {
+              return false;
+            }
+            if (needle) {
+              const hay = `${item.offeringId} ${item.isoCode} ${item.countryName} ${item.serviceCode} ${item.supplierDisplayName}`.toLowerCase();
+              if (!hay.includes(needle)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const ta = a.updatedAt ? Date.parse(a.updatedAt) : a.createdAt ? Date.parse(a.createdAt) : 0;
+            const tb = b.updatedAt ? Date.parse(b.updatedAt) : b.createdAt ? Date.parse(b.createdAt) : 0;
+            if (tb !== ta) return tb - ta;
+            return a.offeringId.localeCompare(b.offeringId);
+          });
+
+        const { page, nextCursor, totalMatched } = paginateAdminItems(items, cursor, limit);
+        const totalReferenceCountries = VIRTUAL_NUMBER_COUNTRIES.length;
+        const demoSeedCorridorCount = DEMO_SEED_CORRIDOR_ISO_CODES.size;
+
+        res.status(200).json({
+          items: page,
+          nextCursor,
+          totalMatched,
+          pageSize: limit,
+          truncated: truncatedSources.length > 0,
+          truncatedSources,
+          environment: 'sandbox',
+          scanCapPerCollection: ADMIN_DEFAULT_SCAN_CAP,
+          referenceSummary: {
+            totalReferenceCountries,
+            demoSeedCorridorCount,
+            pendingIntegrationCountryCount: Math.max(
+              0,
+              totalReferenceCountries - demoSeedCorridorCount,
+            ),
+            note: 'Reference countries in the static directory are NOT live supplier offerings and carry no invented stock, pricing, or delivery ETAs.',
+          },
+          moderationSupport: {
+            readSupported: true,
+            writeWorkflowSupported: false,
+            gapNote:
+              'Firestore allows admin read/update on virtualNumberOfferings, but no backend moderation endpoint or reviewNotes/reviewedByAdminUid schema fields exist yet. Displaying read-only review view.',
+          },
         });
       } catch (err) {
         next(err);
@@ -2306,8 +4918,8 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           reviewNotes: reasonText,
         };
 
-        const activityId = `supact_${nowMs}_adm_${supplierId.slice(0, 6)}`;
-        const logId = `log_${nowMs}_adm_${supplierId.slice(0, 6)}`;
+        const activityId = `supact_${nowMs}_adm_${supplierId.slice(0, 6)}_${crypto.randomBytes(3).toString('hex')}`;
+        const logId = generateAuditLogId(`adm_${supplierId.slice(0, 6)}`, nowMs);
 
         const primaryWrites: Parameters<FirestoreClient['commitWrites']>[0] = [
           {
@@ -2401,12 +5013,42 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         const nowMs = Date.now();
         const supplierId = String(product.supplierId ?? caller.uid);
 
+        // Phase 4.2: Deferred categories (e.g., Social media services) may never be activated,
+        // regardless of supplier approval status or compliance keywords.
+        if (parsed.data.decision === 'active' && isCategoryDeferred(product.category)) {
+          const blockedLogId = generateAuditLogId(`def_${productId.slice(0, 6)}`, nowMs);
+          await db.commitWrites(
+            [
+              {
+                type: 'create',
+                docPath: `auditLogs/${blockedLogId}`,
+                data: {
+                  logId: blockedLogId,
+                  actorUid: caller.uid,
+                  action: 'admin_product_activation_blocked',
+                  resourceType: 'product',
+                  resourceId: productId,
+                  environment: 'sandbox',
+                  summary: `Blocked activation of product ${productId}: category is currently deferred and unavailable.`.slice(0, 500),
+                },
+                serverTimestamps: ['createdAt', 'updatedAt'],
+              },
+            ],
+            caller.idToken,
+          );
+          throw new ApiHttpError(
+            403,
+            'CATEGORY_DEFERRED',
+            'This product category is currently deferred and cannot be activated.',
+          );
+        }
+
         // M11 Phase 1: Re-read owning supplier before activating any product.
         if (parsed.data.decision === 'active') {
           const owningSupplier = await db.getDoc(`suppliers/${supplierId}`, caller.idToken);
           const supplierStatus = String(owningSupplier?.approvalStatus ?? 'missing');
           if (!owningSupplier || supplierStatus !== 'approved') {
-            const blockedLogId = `log_${nowMs}_blk_${productId.slice(0, 6)}`;
+            const blockedLogId = generateAuditLogId(`blk_${productId.slice(0, 6)}`, nowMs);
             await db.commitWrites(
               [
                 {
@@ -2447,8 +5089,8 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           }
         }
 
-        const activityId = `supact_${nowMs}_prd_${productId.slice(0, 6)}`;
-        const logId = `log_${nowMs}_prd_${productId.slice(0, 6)}`;
+        const activityId = `supact_${nowMs}_prd_${productId.slice(0, 6)}_${crypto.randomBytes(3).toString('hex')}`;
+        const logId = generateAuditLogId(`prd_${productId.slice(0, 6)}`, nowMs);
         const noteSuffix = parsed.data.reviewNotes ? ` Note: ${parsed.data.reviewNotes}` : '';
 
         await db.commitWrites(
@@ -2588,9 +5230,19 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
               (p) => p.productId === parsed.data.productId && p.status === 'active',
             );
             if (!product) {
-              const rawProduct = await db
-                .getDoc(`products/${parsed.data.productId}`, caller.idToken)
-                .catch(() => null);
+              const rawProduct =
+                !/[\\/]/.test(parsed.data.productId)
+                  ? await db
+                      .getDoc(`products/${parsed.data.productId}`, caller.idToken)
+                      .catch(() => null)
+                  : null;
+              if (rawProduct && isCategoryDeferred(rawProduct.category)) {
+                throw new ApiHttpError(
+                  403,
+                  'CATEGORY_DEFERRED',
+                  'This product is currently unavailable for sale.',
+                );
+              }
               if (rawProduct && String(rawProduct.status ?? '') === 'active') {
                 const suspendedIds = await loadSuspendedSupplierIds(db, caller.idToken);
                 if (suspendedIds.has(String(rawProduct.supplierId ?? ''))) {
@@ -2602,6 +5254,13 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
                 }
               }
               throw new ApiHttpError(404, 'PRODUCT_NOT_FOUND', 'Active catalog product not found.');
+            }
+            if (isCategoryDeferred(product.category)) {
+              throw new ApiHttpError(
+                403,
+                'CATEGORY_DEFERRED',
+                'This product is currently unavailable for sale.',
+              );
             }
 
             const entitlements = evaluateSubscriptionEntitlements(rawSub as SubscriptionRecord | null);
@@ -2887,7 +5546,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
                 : product.isDemoData,
             };
 
-            const logId = `log_${nowMs}_${orderId.slice(-8)}`;
+            const logId = generateAuditLogId(orderId.slice(-6), nowMs);
             try {
               await db.commitWrites(
                 [
@@ -3152,7 +5811,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           fulfilmentNote,
         };
 
-        const logId = `log_${nowMs}_${orderId.slice(-8)}`;
+        const logId = generateAuditLogId(orderId.slice(-6), nowMs);
         const writes: FirestoreCommitWrite[] = [
           {
             type: 'update',
@@ -3313,7 +5972,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             .catch(() => undefined);
         }
 
-        const logId = `log_${nowMs}_${orderId.slice(-8)}`;
+        const logId = generateAuditLogId(orderId.slice(-6), nowMs);
         const writes: FirestoreCommitWrite[] = [
           {
             type: 'update',
@@ -3521,7 +6180,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         }
 
         const nowMs = Date.now();
-        const logId = `log_${nowMs}_${orderId.slice(-6)}_vncxl`;
+        const logId = generateAuditLogId('vncxl', nowMs);
         const orderUpdate =
           currentStatus === 'pending_payment'
             ? {
@@ -3647,7 +6306,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             previousOrderStatus: currentStatus,
           };
 
-          const logId = `log_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
+          const logId = generateAuditLogId('refreq', nowMs);
           await db.commitWrites(
             [
               {
@@ -3791,7 +6450,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           };
 
           const nowMs = Date.now();
-          const logId = `log_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
+          const logId = generateAuditLogId('refrev', nowMs);
           const writes: FirestoreCommitWrite[] = [
             {
               type: 'update',
@@ -4324,7 +6983,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           occurredAtIso: new Date(nowMs).toISOString(),
         });
 
-        const logId = `log_${nowMs}_adj`;
+        const logId = generateAuditLogId('adj', nowMs);
         await db.commitWrites(
           [
             {
@@ -4553,7 +7212,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           serverTimestamps: ['createdAt', 'updatedAt'],
         });
 
-        const logId = `log_${nowMs}_ba`;
+        const logId = generateAuditLogId('ba', nowMs);
         writes.push({
           type: 'create',
           docPath: `auditLogs/${logId}`,
@@ -4640,7 +7299,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           serverTimestamps: ['updatedAt'],
         });
 
-        const logId = `log_${nowMs}_badf`;
+        const logId = generateAuditLogId('badf', nowMs);
         writes.push({
           type: 'create',
           docPath: `auditLogs/${logId}`,
@@ -4709,7 +7368,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           environment: 'sandbox',
         };
 
-        const logId = `log_${nowMs}_pin`;
+        const logId = generateAuditLogId('pin', nowMs);
         await db.commitWrites(
           [
             {
@@ -4952,7 +7611,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             environment: 'sandbox',
           };
 
-          const logId = `log_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
+          const logId = generateAuditLogId('wdreq', nowMs);
           try {
             await db.commitWrites(
               [
@@ -5100,7 +7759,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             releaseTransactionId: relTxId,
             adminNote: 'Cancelled by reseller prior to payout review.',
           };
-          const logId = `log_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
+          const logId = generateAuditLogId('wdcxl', nowMs);
           const writes: FirestoreCommitWrite[] = [
             {
               type: 'update',
@@ -5289,7 +7948,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
             }
           }
 
-          const logId = `log_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
+          const logId = generateAuditLogId('wdrev', nowMs);
           writes.unshift({
             type: 'update',
             docPath: `withdrawals/${withdrawalId}`,
@@ -5438,7 +8097,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
           ...(parsed.data.anonymize ? { status: 'anonymized' } : { status: 'active' }),
         };
 
-        const logId = `log_${nowMs}_cust`;
+        const logId = generateAuditLogId('cust', nowMs);
         await db.commitWrites(
           [
             {
@@ -6064,7 +8723,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): expre
         };
 
         const nowMs = Date.now();
-        const logId = `log_${nowMs}_refadm`;
+        const logId = generateAuditLogId('refadm', nowMs);
         await db.commitWrites(
           [
             {

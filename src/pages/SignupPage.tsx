@@ -17,6 +17,7 @@ import {
 import { Link, useRouter } from '../lib/RouterContext';
 import { useAuth } from '../lib/AuthContext';
 import { ApiClientError, apiRequest, auth, googleProvider } from '../lib/firebase';
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '../data/legalPolicies';
 import { validateSignupForm } from '../lib/validation';
 
 function parsePlanSelection(search: string): { planId: PlanId; billing: BillingPeriod } | null {
@@ -107,6 +108,9 @@ export function SignupPage() {
         body: {
           fullName: trimmedName,
           acceptedTerms: true,
+          termsVersion: CURRENT_TERMS_VERSION,
+          privacyPolicyVersion: CURRENT_PRIVACY_VERSION,
+          acceptanceSource: 'signup_email',
           intendedPlanId: selectedPlanSummary?.parsed.planId,
           intendedBillingPeriod: selectedPlanSummary?.parsed.billing,
         },
@@ -156,6 +160,9 @@ export function SignupPage() {
         body: {
           fullName: displayName,
           acceptedTerms: true,
+          termsVersion: CURRENT_TERMS_VERSION,
+          privacyPolicyVersion: CURRENT_PRIVACY_VERSION,
+          acceptanceSource: 'signup_google',
           intendedPlanId: selectedPlanSummary?.parsed.planId,
           intendedBillingPeriod: selectedPlanSummary?.parsed.billing,
         },
@@ -332,7 +339,27 @@ export function SignupPage() {
                   className="mt-0.5 w-4 h-4 rounded border-[#E5E5E0] text-[#0D0F12] focus:ring-[#FDE047]"
                 />
                 <span>
-                  I agree to the HUSTLE HUB Terms of Service and Privacy Policy, and confirm my store will only offer legitimate digital products and authorised services.
+                  I agree to the HUSTLE HUB{' '}
+                  <Link
+                    to="/terms"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-[#0D0F12] underline underline-offset-2 hover:text-[#525866]"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    Terms of Service
+                  </Link>{' '}
+                  and{' '}
+                  <Link
+                    to="/privacy"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="font-semibold text-[#0D0F12] underline underline-offset-2 hover:text-[#525866]"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    Privacy Policy
+                  </Link>
+                  , and confirm my store will only offer legitimate digital products and authorised services.
                 </span>
               </label>
               {errors.acceptedTerms && (

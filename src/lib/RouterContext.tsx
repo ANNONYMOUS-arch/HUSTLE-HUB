@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { matchAppRoute, normalizePathname } from './router';
+import { normalizePathname } from './router';
+import { buildRouteJsonLd, buildRouteSeoMetadata, serializeJsonLd } from './seo';
 
 interface RouterContextValue {
   pathname: string;
@@ -8,6 +9,67 @@ interface RouterContextValue {
 }
 
 const RouterContext = createContext<RouterContextValue | null>(null);
+
+function upsertMetaTag(attr: 'name' | 'property', key: string, content: string | null) {
+  const matches = Array.from(document.head.querySelectorAll(`meta[${attr}="${key}"]`));
+  if (content === null) {
+    for (const el of matches) {
+      el.remove();
+    }
+    return;
+  }
+  let target = matches[0] as HTMLMetaElement | undefined;
+  for (let i = 1; i < matches.length; i += 1) {
+    matches[i].remove();
+  }
+  if (!target) {
+    target = document.createElement('meta');
+    target.setAttribute(attr, key);
+    document.head.appendChild(target);
+  }
+  target.setAttribute('content', content);
+}
+
+function upsertCanonicalLink(href: string | null) {
+  const matches = Array.from(document.head.querySelectorAll('link[rel="canonical"]'));
+  if (href === null) {
+    for (const el of matches) {
+      el.remove();
+    }
+    return;
+  }
+  let target = matches[0] as HTMLLinkElement | undefined;
+  for (let i = 1; i < matches.length; i += 1) {
+    matches[i].remove();
+  }
+  if (!target) {
+    target = document.createElement('link');
+    target.setAttribute('rel', 'canonical');
+    document.head.appendChild(target);
+  }
+  target.setAttribute('href', href);
+}
+
+function upsertJsonLdScript(data: Record<string, unknown> | null) {
+  const matches = Array.from(document.head.querySelectorAll('script#hh-jsonld'));
+  if (!data) {
+    for (const el of matches) {
+      el.remove();
+    }
+    return;
+  }
+  let target = matches[0] as HTMLScriptElement | undefined;
+  for (let i = 1; i < matches.length; i += 1) {
+    matches[i].remove();
+  }
+  if (!target) {
+    target = document.createElement('script');
+    target.id = 'hh-jsonld';
+    target.type = 'application/ld+json';
+    document.head.appendChild(target);
+  }
+  target.textContent = serializeJsonLd(data);
+}
 
 export function RouterProvider({ children }: { children: React.ReactNode }) {
   const [locationState, setLocationState] = useState(() => ({
@@ -27,8 +89,39 @@ export function RouterProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const matched = matchAppRoute(locationState.pathname);
-    document.title = matched ? matched.title : 'Page Not Found — HUSTLE HUB';
+    const origin = window.location.origin;
+    // Preserve server-injected APP_URL canonical origin when present
+    const existingCanonical = document.head.querySelector('link[rel="canonical"]')?.getAttribute('href');
+    let canonicalOrigin = origin;
+    if (existingCanonical) {
+      try {
+        canonicalOrigin = new URL(existingCanonical).origin;
+      } catch {
+        canonicalOrigin = origin;
+      }
+    }
+    const meta = buildRouteSeoMetadata(locationState.pathname, canonicalOrigin);
+
+    document.title = meta.title;
+    upsertMetaTag('name', 'description', meta.description);
+    upsertMetaTag('name', 'robots', meta.robots);
+    upsertCanonicalLink(meta.canonicalUrl);
+    upsertMetaTag('property', 'og:type', meta.ogType);
+    upsertMetaTag('property', 'og:site_name', meta.ogSiteName);
+    upsertMetaTag('property', 'og:locale', meta.ogLocale);
+    upsertMetaTag('property', 'og:title', meta.ogTitle);
+    upsertMetaTag('property', 'og:description', meta.ogDescription);
+    upsertMetaTag('property', 'og:url', meta.ogUrl);
+    upsertMetaTag('property', 'og:image', meta.ogImage);
+    upsertMetaTag('property', 'og:image:alt', meta.ogImageAlt);
+    upsertMetaTag('name', 'twitter:card', meta.twitterCard);
+    upsertMetaTag('name', 'twitter:title', meta.twitterTitle);
+    upsertMetaTag('name', 'twitter:description', meta.twitterDescription);
+    upsertMetaTag('name', 'twitter:image', meta.twitterImage);
+    upsertMetaTag('name', 'twitter:image:alt', meta.twitterImageAlt);
+
+    const jsonLd = buildRouteJsonLd(locationState.pathname, canonicalOrigin);
+    upsertJsonLdScript(jsonLd);
   }, [locationState.pathname]);
 
   const navigate = useCallback((to: string, options?: { replace?: boolean }) => {

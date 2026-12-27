@@ -38,10 +38,10 @@ export function MarketingHeader() {
           <Logo />
         </Link>
 
-        {/* Centre: How It Works, Products, Pricing */}
+        {/* Centre: How It Works, Products, Pricing, About, Help */}
         <nav
           aria-label="Primary navigation"
-          className="hidden md:flex items-center gap-8 text-sm font-medium text-[#525866]"
+          className="hidden md:flex items-center gap-6 lg:gap-8 text-sm font-medium text-[#525866]"
         >
           <Link
             to="/#how-it-works"
@@ -56,10 +56,22 @@ export function MarketingHeader() {
             Products
           </Link>
           <Link
-            to="/#pricing"
+            to="/pricing"
             className="hover:text-[#0D0F12] transition-colors whitespace-nowrap shrink-0"
           >
             Pricing
+          </Link>
+          <Link
+            to="/about"
+            className="hover:text-[#0D0F12] transition-colors whitespace-nowrap shrink-0"
+          >
+            About
+          </Link>
+          <Link
+            to="/help"
+            className="hover:text-[#0D0F12] transition-colors whitespace-nowrap shrink-0"
+          >
+            Help
           </Link>
         </nav>
 
@@ -124,10 +136,24 @@ export function MarketingHeader() {
             </button>
             <button
               type="button"
-              onClick={() => handleNavClick('/#pricing')}
+              onClick={() => handleNavClick('/pricing')}
               className="text-left px-3 py-2.5 text-sm font-medium text-[#0D0F12] rounded-[10px] hover:bg-[#F8F8F6] cursor-pointer"
             >
               Pricing
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNavClick('/about')}
+              className="text-left px-3 py-2.5 text-sm font-medium text-[#0D0F12] rounded-[10px] hover:bg-[#F8F8F6] cursor-pointer"
+            >
+              About
+            </button>
+            <button
+              type="button"
+              onClick={() => handleNavClick('/help')}
+              className="text-left px-3 py-2.5 text-sm font-medium text-[#0D0F12] rounded-[10px] hover:bg-[#F8F8F6] cursor-pointer"
+            >
+              Help
             </button>
             {!isSignedIn && (
               <button

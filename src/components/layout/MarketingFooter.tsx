@@ -1,8 +1,12 @@
 import React from 'react';
 import { Logo } from '../../design-system';
+import { useAuth } from '../../lib/AuthContext';
 import { Link } from '../../lib/RouterContext';
 
 export function MarketingFooter() {
+  const { authReady, firebaseUser } = useAuth();
+  const isSignedIn = authReady && Boolean(firebaseUser);
+
   return (
     <footer className="bg-[#0D0F12] text-white border-t border-white/10">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14">
@@ -47,8 +51,38 @@ export function MarketingFooter() {
                 </Link>
               </li>
               <li>
-                <Link to="/#pricing" className="hover:text-white transition-colors">
+                <Link to="/virtual-numbers" className="hover:text-white transition-colors">
+                  Virtual Numbers
+                </Link>
+              </li>
+              <li>
+                <Link to="/airtime-data" className="hover:text-white transition-colors">
+                  Airtime &amp; Data
+                </Link>
+              </li>
+              <li>
+                <Link to="/gift-cards" className="hover:text-white transition-colors">
+                  Gift Cards
+                </Link>
+              </li>
+              <li>
+                <Link to="/gaming" className="hover:text-white transition-colors">
+                  Gaming
+                </Link>
+              </li>
+              <li>
+                <Link to="/usa-esim" className="hover:text-white transition-colors">
+                  USA eSIM
+                </Link>
+              </li>
+              <li>
+                <Link to="/pricing" className="hover:text-white transition-colors">
                   Pricing
+                </Link>
+              </li>
+              <li>
+                <Link to="/about" className="hover:text-white transition-colors">
+                  About
                 </Link>
               </li>
               <li>
@@ -57,49 +91,111 @@ export function MarketingFooter() {
                 </Link>
               </li>
               <li>
-                <Link to="/#faq" className="hover:text-white transition-colors">
-                  FAQ
+                <Link to="/help" className="hover:text-white transition-colors">
+                  Help Centre
                 </Link>
               </li>
             </ul>
           </div>
 
           <div className="md:col-span-3 space-y-3">
-            <h4 className="text-sm font-semibold text-white font-heading">Environments</h4>
+            <h4 className="text-sm font-semibold text-white font-heading">
+              {isSignedIn ? 'Workspace' : 'Explore'}
+            </h4>
             <ul className="space-y-2.5 text-sm text-[#A1A7B3]">
-              <li>
-                <Link to="/dashboard" className="hover:text-white transition-colors">
-                  Reseller Dashboard
-                </Link>
-              </li>
-              <li>
-                <Link to="/store-builder" className="hover:text-white transition-colors">
-                  Store Builder
-                </Link>
-              </li>
-              <li>
-                <Link to="/marketplace" className="hover:text-white transition-colors">
-                  Product Marketplace
-                </Link>
-              </li>
-              <li>
-                <Link to="/admin" className="hover:text-white transition-colors">
-                  Super Admin Console
-                </Link>
-              </li>
+              {isSignedIn ? (
+                <>
+                  <li>
+                    <Link to="/dashboard" className="hover:text-white transition-colors">
+                      Reseller Dashboard
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/store-builder" className="hover:text-white transition-colors">
+                      Store Builder
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/marketplace" className="hover:text-white transition-colors">
+                      Product Marketplace
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/orders" className="hover:text-white transition-colors">
+                      Orders
+                    </Link>
+                  </li>
+                </>
+              ) : (
+                <>
+                  <li>
+                    <Link to="/#storefront-preview" className="hover:text-white transition-colors">
+                      Storefront Preview
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/#products" className="hover:text-white transition-colors">
+                      Products
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/pricing" className="hover:text-white transition-colors">
+                      Pricing Plans
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/about" className="hover:text-white transition-colors">
+                      About HUSTLE HUB
+                    </Link>
+                  </li>
+                  <li>
+                    <Link to="/help" className="hover:text-white transition-colors">
+                      Help Centre
+                    </Link>
+                  </li>
+                </>
+              )}
             </ul>
           </div>
 
           <div className="md:col-span-2 space-y-3">
-            <h4 className="text-sm font-semibold text-white font-heading">Account</h4>
+            <h4 className="text-sm font-semibold text-white font-heading">Legal &amp; Contact</h4>
             <ul className="space-y-2.5 text-sm text-[#A1A7B3]">
               <li>
-                <Link to="/login" className="hover:text-white transition-colors">
+                <Link to="/terms" className="hover:text-white transition-colors">
+                  Terms of Service
+                </Link>
+              </li>
+              <li>
+                <Link to="/privacy" className="hover:text-white transition-colors">
+                  Privacy Policy
+                </Link>
+              </li>
+              <li>
+                <Link to="/refund-policy" className="hover:text-white transition-colors">
+                  Refund Policy
+                </Link>
+              </li>
+              <li>
+                <Link to="/acceptable-use" className="hover:text-white transition-colors">
+                  Acceptable Use
+                </Link>
+              </li>
+              <li>
+                <Link to="/contact" className="hover:text-white transition-colors">
+                  Contact
+                </Link>
+              </li>
+            </ul>
+            <h4 className="text-sm font-semibold text-white font-heading pt-4">Account</h4>
+            <ul className="space-y-2.5 text-sm text-[#A1A7B3]">
+              <li>
+                <Link to="/login" rel="nofollow" className="hover:text-white transition-colors">
                   Log in
                 </Link>
               </li>
               <li>
-                <Link to="/signup" className="hover:text-white transition-colors">
+                <Link to="/signup" rel="nofollow" className="hover:text-white transition-colors">
                   Open Your Store
                 </Link>
               </li>
@@ -109,7 +205,7 @@ export function MarketingFooter() {
 
         <div className="pt-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-[#A1A7B3]">
           <p>© {new Date().getFullYear()} HUSTLE HUB. Your Hustle. Your Business.</p>
-          <p>Milestone 1.3 foundation preview — demonstration metrics and non-operational checkout only.</p>
+          <p>Sandbox preview — demonstration metrics, simulated payments, and illustrative supplier listings. Live payments and verified supplier fulfilment are not yet active.</p>
         </div>
       </div>
     </footer>

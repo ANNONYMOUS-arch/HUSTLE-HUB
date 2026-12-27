@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { createServerApp } from './src/server/app.ts';
@@ -16,18 +17,25 @@ async function startServer() {
   const port = resolveServerPort();
 
   let viteMiddleware;
+  let renderDevHtml;
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     viteMiddleware = vite.middlewares;
+    const indexHtmlPath = path.resolve(process.cwd(), 'index.html');
+    renderDevHtml = async (url: string) => {
+      const template = fs.readFileSync(indexHtmlPath, 'utf-8');
+      return vite.transformIndexHtml(url, template);
+    };
   }
 
   const app = createServerApp({
     nodeEnv,
     distDir: path.resolve(process.cwd(), 'dist'),
     viteMiddleware,
+    renderDevHtml,
   });
 
   app.listen(port, '0.0.0.0', () => {

@@ -4,6 +4,7 @@ import {
   buildProductAssistantRecommendations,
   calculateKoboUnitEconomics,
   CANONICAL_DEMO_PRODUCTS,
+  isCategoryDeferred,
   sanitizeCatalogProductForReseller,
   validateProductCompliance,
 } from './catalog.ts';
@@ -205,4 +206,16 @@ test('M11 Phase 1 compliance filter blocks betting, sportsbook, casino, gambling
     const res = validateProductCompliance(item);
     assert.equal(res.valid, true, `Expected legitimate gaming listing to pass: ${item.name} (${res.reason})`);
   }
+});
+
+test('isCategoryDeferred normalizes whitespace/case and safely handles unexpected non-string values', () => {
+  assert.equal(isCategoryDeferred('Social media services'), true);
+  assert.equal(isCategoryDeferred('  SOCIAL   media\tSERVICES  '), true);
+  assert.equal(isCategoryDeferred('Virtual numbers'), false);
+  assert.equal(isCategoryDeferred('Gaming products'), false);
+  assert.equal(isCategoryDeferred(''), false);
+  assert.equal(isCategoryDeferred(null), false);
+  assert.equal(isCategoryDeferred(undefined), false);
+  assert.equal(isCategoryDeferred(123), false);
+  assert.equal(isCategoryDeferred({ category: 'Social media services' }), false);
 });

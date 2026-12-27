@@ -120,6 +120,9 @@ export function CheckoutPage() {
 
   const [initiating, setInitiating] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  const [cancelFeedback, setCancelFeedback] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
@@ -253,6 +256,39 @@ export function CheckoutPage() {
       );
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleCancelRenewal = async () => {
+    setCancelling(true);
+    setErrorMessage(null);
+    setCancelFeedback(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Your session has expired. Sign in again.');
+      const res = await apiRequest<{
+        idempotent: boolean;
+        alreadyCancelled: boolean;
+        refundIssued: boolean;
+        subscription: SubscriptionRecord | null;
+        entitlements: SubscriptionEntitlements;
+        message: string;
+      }>('/api/v1/subscriptions/cancel', {
+        method: 'POST',
+        idToken: token,
+        body: { reason: 'User requested renewal cancellation from checkout' },
+      });
+      setCurrentSub(res.subscription);
+      setCurrentEntitlements(res.entitlements);
+      setConfirmCancelOpen(false);
+      setCancelFeedback(res.message);
+      await Promise.all([loadSubscriptionAndHistory(), refreshSession(false)]);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to cancel subscription renewal right now.',
+      );
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -666,13 +702,19 @@ export function CheckoutPage() {
                   <Badge
                     tone={
                       currentEntitlements?.effectiveStatus === 'active'
-                        ? 'emerald'
-                        : currentEntitlements?.effectiveStatus === 'expired'
+                        ? currentSub?.cancelAtPeriodEnd || currentEntitlements?.cancelAtPeriodEnd
+                          ? 'yellow'
+                          : 'emerald'
+                        : currentEntitlements?.effectiveStatus === 'expired' ||
+                            currentEntitlements?.effectiveStatus === 'cancelled'
                           ? 'red'
                           : 'neutral'
                     }
                   >
-                    {(currentEntitlements?.effectiveStatus ?? 'inactive').toUpperCase()}
+                    {currentEntitlements?.effectiveStatus === 'active' &&
+                    (currentSub?.cancelAtPeriodEnd || currentEntitlements?.cancelAtPeriodEnd)
+                      ? 'CANCELS AT PERIOD END'
+                      : (currentEntitlements?.effectiveStatus ?? 'inactive').toUpperCase()}
                   </Badge>
                 }
               />
@@ -721,12 +763,98 @@ export function CheckoutPage() {
                 ) : null}
                 {currentSub?.expiresAt && (
                   <div className="flex justify-between pt-2 border-t border-[#E5E5E0]">
-                    <span className="text-[#525866]">Sandbox Period Ends</span>
+                    <span className="text-[#525866]">
+                      {currentSub.cancelAtPeriodEnd ? 'Access Continues Until' : 'Sandbox Period Ends'}
+                    </span>
                     <span className="font-mono text-xs text-[#0D0F12]">
                       {new Date(currentSub.expiresAt).toLocaleDateString('en-NG')}
                     </span>
                   </div>
                 )}
+
+                {cancelFeedback && (
+                  <Alert tone="info" title="Renewal Update">
+                    {cancelFeedback}
+                  </Alert>
+                )}
+
+                {currentEntitlements?.effectiveStatus === 'active' &&
+                  (currentSub?.cancelAtPeriodEnd || currentEntitlements?.cancelAtPeriodEnd) && (
+                    <div className="pt-2 border-t border-[#E5E5E0]">
+                      <Alert tone="warning" title="Renewal cancelled">
+                        Future renewals are stopped. No automatic refund is issued. Your current
+                        paid access continues until{' '}
+                        {currentSub?.expiresAt
+                          ? new Date(currentSub.expiresAt).toLocaleDateString('en-NG')
+                          : 'the end of your billing period'}
+                        . Billing and payment history remain preserved.
+                      </Alert>
+                    </div>
+                  )}
+
+                {currentEntitlements?.effectiveStatus === 'cancelled' && (
+                  <div className="pt-2 border-t border-[#E5E5E0]">
+                    <Alert tone="info" title="Subscription cancelled">
+                      Your subscription is cancelled. Existing order records, payment history, and
+                      billing records remain preserved.
+                    </Alert>
+                  </div>
+                )}
+
+                {currentEntitlements?.effectiveStatus === 'active' &&
+                  !currentSub?.cancelAtPeriodEnd &&
+                  !currentEntitlements?.cancelAtPeriodEnd && (
+                    <div className="pt-3 border-t border-[#E5E5E0] space-y-3">
+                      {!confirmCancelOpen ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          fullWidth
+                          onClick={() => {
+                            setCancelFeedback(null);
+                            setConfirmCancelOpen(true);
+                          }}
+                        >
+                          Cancel Renewal
+                        </Button>
+                      ) : (
+                        <div className="rounded-[12px] bg-[#FEFCE8] border border-[#FDE047] p-3.5 space-y-3">
+                          <p className="text-xs text-[#0D0F12] leading-relaxed">
+                            Cancelling stops future renewals and does <strong>not</strong> issue an
+                            automatic refund for your current payment. Your paid access will
+                            continue until{' '}
+                            <strong>
+                              {currentSub?.expiresAt
+                                ? new Date(currentSub.expiresAt).toLocaleDateString('en-NG')
+                                : 'the end of your current billing period'}
+                            </strong>
+                            . All billing and payment history remains preserved.
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <Button
+                              type="button"
+                              variant="danger"
+                              size="sm"
+                              isLoading={cancelling}
+                              onClick={handleCancelRenewal}
+                            >
+                              Confirm Cancellation
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={cancelling}
+                              onClick={() => setConfirmCancelOpen(false)}
+                            >
+                              Keep Active
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
               </CardBody>
             </Card>
 

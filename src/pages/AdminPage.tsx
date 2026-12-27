@@ -1,7 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Ban, Check, ClipboardList, RefreshCw, RotateCcw, ShieldCheck, Store, Users, XCircle } from 'lucide-react';
-import { Alert, Badge, Button, Card, CardBody, CardHeader, Modal, PageHeader } from '../design-system';
-import { DashboardShell } from '../components/layout/DashboardShell';
+import { Ban, Check, ClipboardList, RefreshCw, RotateCcw, ShieldCheck, Store, XCircle } from 'lucide-react';
+import { Alert, Badge, Button, Card, CardBody, CardHeader, Modal } from '../design-system';
+import {
+  ADMIN_SCROLL_ANCHOR_STORAGE_KEY,
+  AdminLayout,
+  AdminOverviewSection,
+  AdminPlannedModule,
+  AdminSectionHeader,
+  findAdminNavItem,
+  type AdminSectionId,
+} from '../components/admin';
+import type { AdminOverviewResponse } from '../lib/adminAnalytics';
 import { useAuth } from '../lib/AuthContext';
 import type { PublicCatalogProduct, SupplierProfile } from '../lib/catalog';
 import { apiRequest } from '../lib/firebase';
@@ -24,8 +33,11 @@ interface AuditLogEntry {
 export function AdminPage() {
   const { navigate } = useRouter();
   const { getIdToken } = useAuth();
+  const [activeSection, setActiveSection] = useState<AdminSectionId>('overview');
   const [serverVerifiedAdmin, setServerVerifiedAdmin] = useState(false);
   const [adminAuthority, setAdminAuthority] = useState<'admin_marker' | 'bootstrap_email' | 'none'>('none');
+  const [overviewData, setOverviewData] = useState<AdminOverviewResponse | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [suppliers, setSuppliers] = useState<SupplierProfile[]>([]);
   const [products, setProducts] = useState<PublicCatalogProduct[]>([]);
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
@@ -48,15 +60,16 @@ export function AdminPage() {
 
   const loadAdminWorkspace = useCallback(async () => {
     setLoadingModeration(true);
+    setOverviewError(null);
     try {
       const token = await getIdToken();
       if (!token) return;
-      const overview = await apiRequest<{
-        status: string;
-        adminAuthority?: 'admin_marker' | 'bootstrap_email' | 'none';
-      }>('/api/v1/admin/overview', { idToken: token });
+      const overview = await apiRequest<AdminOverviewResponse>('/api/v1/admin/overview', {
+        idToken: token,
+      });
       setServerVerifiedAdmin(true);
       setAdminAuthority(overview.adminAuthority ?? 'none');
+      setOverviewData(overview);
 
       const [modRes, refRes, wdRes, m8RefRes] = await Promise.all([
         apiRequest<{
@@ -80,8 +93,14 @@ export function AdminPage() {
       setAuditLogs(refRes.auditLogs);
       setWithdrawals(wdRes.withdrawals);
       setReferrals(m8RefRes.referrals);
-    } catch {
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to verify admin session or load moderation queues.';
       setServerVerifiedAdmin(false);
+      setOverviewError(msg);
+      setFeedback(msg);
     } finally {
       setLoadingModeration(false);
     }
@@ -90,6 +109,27 @@ export function AdminPage() {
   useEffect(() => {
     void loadAdminWorkspace();
   }, [loadAdminWorkspace]);
+
+  // Honor cross-route anchor scroll requests coming from /admin/users or /admin/subscriptions
+  useEffect(() => {
+    if (loadingModeration) return;
+    let pendingAnchor: string | null = null;
+    try {
+      pendingAnchor = window.sessionStorage.getItem(ADMIN_SCROLL_ANCHOR_STORAGE_KEY);
+      if (pendingAnchor) {
+        window.sessionStorage.removeItem(ADMIN_SCROLL_ANCHOR_STORAGE_KEY);
+      }
+    } catch {
+      pendingAnchor = null;
+    }
+    if (!pendingAnchor) return;
+    requestAnimationFrame(() => {
+      const el = document.getElementById(pendingAnchor!);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  }, [loadingModeration]);
 
   const handleReviewSupplier = async (
     supplierId: string,
@@ -265,39 +305,77 @@ export function AdminPage() {
     }
   };
 
+  const handleSelectSection = (section: AdminSectionId) => {
+    const item = findAdminNavItem(section);
+    if (item.route && item.route !== '/admin') {
+      navigate(item.route);
+      return;
+    }
+    setActiveSection(section);
+    if (item.availability === 'live' && item.anchorId) {
+      requestAnimationFrame(() => {
+        const el = document.getElementById(item.anchorId!);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } else {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      });
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const activeNavItem = findAdminNavItem(activeSection);
+  const showPlannedPanel = activeNavItem.availability === 'planned';
+  const authorityText = serverVerifiedAdmin
+    ? adminAuthority === 'admin_marker'
+      ? 'Admin marker verified'
+      : 'Bootstrap admin session'
+    : 'Admin gate active';
+
   return (
-    <DashboardShell
-      pageTitle="Super Admin Console"
-      breadcrumb="Platform Governance / Super Admin"
-      environmentMode="admin"
+    <AdminLayout
+      activeSection={activeSection}
+      onSelectSection={handleSelectSection}
+      adminAuthority={adminAuthority}
       headerAction={
-        <Button variant="outline" size="sm" onClick={() => navigate('/dashboard')}>
-          Switch to Reseller View
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            leftIcon={<RefreshCw className={`w-3.5 h-3.5 ${loadingModeration ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadAdminWorkspace()}
+          >
+            Refresh
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => navigate('/dashboard')}>
+            Reseller View
+          </Button>
+        </div>
       }
     >
-      <div className="space-y-6">
-        <PageHeader
-          kicker="Platform Governance"
+      {showPlannedPanel ? (
+        <div className="space-y-6">
+          <AdminSectionHeader
+            title={activeNavItem.label}
+            description={activeNavItem.description}
+          />
+          <AdminPlannedModule
+            item={activeNavItem}
+            onReturnToActive={() => handleSelectSection('overview')}
+          />
+        </div>
+      ) : (
+      <div id="admin-overview" className="space-y-6 scroll-mt-20">
+        <AdminSectionHeader
           title="Super Admin Console"
           description="Approve supplier applications, moderate digital catalog listings, process sandbox refund approvals, and inspect immutable audit logs."
           action={
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                leftIcon={<RefreshCw className={`w-3.5 h-3.5 ${loadingModeration ? 'animate-spin' : ''}`} />}
-                onClick={() => void loadAdminWorkspace()}
-              >
-                Refresh
-              </Button>
-              <Badge tone={serverVerifiedAdmin ? (adminAuthority === 'admin_marker' ? 'emerald' : 'yellow') : 'yellow'}>
-                {serverVerifiedAdmin
-                  ? adminAuthority === 'admin_marker'
-                    ? 'Admin Marker Verified'
-                    : 'Bootstrap Admin Session'
-                  : 'Admin Gate Active'}
-              </Badge>
+            <div className="flex items-center gap-2 text-xs text-[#525866] whitespace-nowrap">
+              <span className="font-medium text-[#0D0F12]">{authorityText}</span>
+              <span aria-hidden="true">·</span>
+              <span>Sandbox mode</span>
             </div>
           }
         />
@@ -308,63 +386,24 @@ export function AdminPage() {
           </Alert>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          <Card padding="md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#525866]">Supplier Applications</span>
-              <Users className="w-4 h-4 text-[#525866]" aria-hidden="true" />
-            </div>
-            <p className="mt-2 font-heading text-2xl font-bold text-[#0D0F12] tabular-nums">
-              {suppliers.length}
-            </p>
-            <p className="mt-1 text-xs text-[#525866]">
-              {suppliers.filter((s) => s.approvalStatus === 'pending_review').length} awaiting review
-            </p>
-          </Card>
-
-          <Card padding="md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#525866]">Submitted Products</span>
-              <Store className="w-4 h-4 text-[#525866]" aria-hidden="true" />
-            </div>
-            <p className="mt-2 font-heading text-2xl font-bold text-[#0D0F12] tabular-nums">
-              {products.length}
-            </p>
-            <p className="mt-1 text-xs text-[#525866]">
-              {products.filter((p) => p.status === 'pending_approval').length} pending approval
-            </p>
-          </Card>
-
-          <Card padding="md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#525866]">Refund Requests</span>
-              <RotateCcw className="w-4 h-4 text-[#525866]" aria-hidden="true" />
-            </div>
-            <p className="mt-2 font-heading text-2xl font-bold text-[#0D0F12] tabular-nums">
-              {refunds.length}
-            </p>
-            <p className="mt-1 text-xs text-[#525866]">
-              {refunds.filter((r) => r.refundStatus === 'requested').length} awaiting decision
-            </p>
-          </Card>
-
-          <Card padding="md">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#525866]">Audit Trail Events</span>
-              <ShieldCheck className="w-4 h-4 text-[#0D0F12]" aria-hidden="true" />
-            </div>
-            <p className="mt-2 font-heading text-2xl font-bold text-[#0D0F12] tabular-nums">
-              {auditLogs.length}
-            </p>
-            <p className="mt-1 text-xs text-[#525866]">Immutable sandbox logs</p>
-          </Card>
-        </div>
+        <AdminOverviewSection
+          overview={overviewData}
+          loading={loadingModeration}
+          error={overviewError}
+          onNavigateSection={handleSelectSection}
+        />
 
         {/* Supplier Approvals Table */}
+        <div id="admin-suppliers" className="scroll-mt-20">
         <Card>
           <CardHeader
-            title="Supplier Approval Queue"
-            description="Only admin-approved suppliers can submit digital catalog listings."
+            title="Supplier Approval Queue (Legacy Inline View)"
+            description="Only admin-approved suppliers can submit digital catalog listings. Use Suppliers for full search, filters, and suspension details."
+            action={
+              <Button variant="outline" size="sm" onClick={() => navigate('/admin/suppliers')}>
+                Open Suppliers Page
+              </Button>
+            }
           />
           <CardBody>
             {suppliers.length === 0 ? (
@@ -447,11 +486,19 @@ export function AdminPage() {
           </CardBody>
         </Card>
 
+        </div>
+
         {/* Product Moderation Table */}
+        <div id="admin-products" className="scroll-mt-20">
         <Card>
           <CardHeader
-            title="Supplier Product Moderation"
-            description="Review submitted products before they become selectable by resellers."
+            title="Supplier Product Moderation (Legacy Inline View)"
+            description="Review submitted products before they become selectable by resellers. Use Products for full search, filters, and virtual number offerings."
+            action={
+              <Button variant="outline" size="sm" onClick={() => navigate('/admin/products')}>
+                Open Products Page
+              </Button>
+            }
           />
           <CardBody>
             {products.length === 0 ? (
@@ -522,7 +569,10 @@ export function AdminPage() {
           </CardBody>
         </Card>
 
+        </div>
+
         {/* Refund Moderation Queue */}
+        <div id="admin-refunds" className="scroll-mt-20">
         <Card>
           <CardHeader
             title="Sandbox Refund Moderation Queue"
@@ -598,12 +648,22 @@ export function AdminPage() {
           </CardBody>
         </Card>
 
+        </div>
+
         {/* Sandbox Withdrawal Moderation Queue (M7) */}
+        <div id="admin-finance" className="space-y-6 scroll-mt-20">
         <Card>
           <CardHeader
             title="Sandbox Withdrawal Approval Queue (No Live Bank Transfer)"
-            description="Review reseller withdrawal requests. Rejections release reserved funds back to Available Balance; Completed records sandbox payout settlement."
-            action={<Badge tone="yellow">SANDBOX ONLY</Badge>}
+            description="Legacy inline operational queue. Rejections release reserved funds back to Available Balance; Completed records sandbox payout settlement."
+            action={
+              <div className="flex items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => navigate('/admin/withdrawals')}>
+                  Read-only Directory
+                </Button>
+                <Badge tone="yellow">SANDBOX ONLY</Badge>
+              </div>
+            }
           />
           <CardBody>
             {withdrawals.length === 0 ? (
@@ -767,7 +827,10 @@ export function AdminPage() {
           </CardBody>
         </Card>
 
+        </div>
+
         {/* Referral Moderation Queue (M8) */}
+        <div id="admin-referrals" className="scroll-mt-20">
         <Card>
           <CardHeader
             title="Referral Anti-Abuse Moderation Queue (M8)"
@@ -841,7 +904,10 @@ export function AdminPage() {
           </CardBody>
         </Card>
 
+        </div>
+
         {/* Platform Audit Log */}
+        <div id="admin-security" className="scroll-mt-20">
         <Card>
           <CardHeader
             title="Platform Audit Logs (Sandbox)"
@@ -866,7 +932,9 @@ export function AdminPage() {
             )}
           </CardBody>
         </Card>
+        </div>
       </div>
+      )}
 
       <Modal
         isOpen={Boolean(suspendTarget)}
@@ -922,6 +990,6 @@ export function AdminPage() {
           />
         </div>
       </Modal>
-    </DashboardShell>
+    </AdminLayout>
   );
 }

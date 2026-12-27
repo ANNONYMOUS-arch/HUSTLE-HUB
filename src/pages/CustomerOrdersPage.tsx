@@ -29,6 +29,7 @@ import {
 import { DashboardShell } from '../components/layout/DashboardShell';
 import { useAuth } from '../lib/AuthContext';
 import { CANONICAL_DEMO_PRODUCTS, type PublicCatalogProduct } from '../lib/catalog';
+import { OFFICIAL_CONTACT_EMAIL } from '../data/legalPolicies';
 import { apiRequest } from '../lib/firebase';
 import {
   estimatePaystackGatewayFeeKobo,
@@ -862,7 +863,7 @@ export function CustomerOrdersPage() {
               <div className="py-2 flex justify-between">
                 <span className="text-[#525866]">Support Contact</span>
                 <span className="text-[#0D0F12]">
-                  {storeDraft?.contactEmail || userProfile?.email || 'support@hustlehub.app'}
+                  {storeDraft?.contactEmail || userProfile?.email || OFFICIAL_CONTACT_EMAIL}
                 </span>
               </div>
               {actionOrder.virtualNumberSelection && (

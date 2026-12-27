@@ -6,6 +6,17 @@ import { createApiV1Router } from './apiRouter.ts';
 import type { VerifyTokenFn } from './firebaseAuth.ts';
 import type { FirestoreClient } from './firestoreRest.ts';
 import type { VirtualNumberSupplierAdapter } from './virtualNumbersSupplier.ts';
+import {
+  PUBLIC_INDEXABLE_ROUTES,
+  isKnownRoutePath,
+  matchAppRoute,
+  normalizePathname,
+} from '../lib/router.ts';
+import {
+  buildRouteJsonLd,
+  buildRouteSeoMetadata,
+  injectHeadSeoTags,
+} from '../lib/seo.ts';
 
 export interface CreateServerAppOptions {
   nodeEnv?: string;
@@ -15,6 +26,7 @@ export interface CreateServerAppOptions {
   firebaseProjectId?: string;
   webhookSecret?: string;
   viteMiddleware?: express.RequestHandler;
+  renderDevHtml?: (url: string) => Promise<string>;
   verifyToken?: VerifyTokenFn;
   firestoreClient?: FirestoreClient;
   virtualNumberAdapter?: VirtualNumberSupplierAdapter;
@@ -67,12 +79,95 @@ export function buildAllowedOrigins(options: {
   return origins;
 }
 
+function resolvePublicBaseUrl(req: Request, configuredAppUrl?: string): string {
+  const trimmedConfigured = configuredAppUrl?.trim();
+  if (trimmedConfigured) {
+    try {
+      const parsed = new URL(trimmedConfigured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to validated request origin
+    }
+  }
+
+  const host = req.get('host')?.trim();
+  if (host) {
+    const protocol = req.protocol === 'https' ? 'https' : 'http';
+    try {
+      const parsed = new URL(`${protocol}://${host}`);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to localhost default
+    }
+  }
+
+  return 'http://localhost:3000';
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function isHtmlNavigationRequest(req: Request): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return false;
+  }
+  const pathname = req.path;
+  if (
+    pathname.startsWith('/api') ||
+    pathname.startsWith('/@') ||
+    pathname.startsWith('/src/') ||
+    pathname.startsWith('/node_modules/') ||
+    pathname.startsWith('/assets/')
+  ) {
+    return false;
+  }
+  const lastSegment = pathname.split('/').pop() ?? '';
+  if (lastSegment.includes('.')) {
+    return false;
+  }
+  return true;
+}
+
+function renderSeoHtml(rawHtml: string, pathname: string, baseUrl: string): {
+  html: string;
+  statusCode: 200 | 404;
+  robotsHeader: string | null;
+} {
+  const matched = matchAppRoute(pathname);
+  const known = isKnownRoutePath(pathname);
+  const robotsHeader = !known
+    ? 'noindex, nofollow'
+    : matched !== null && matched.robots !== 'index, follow'
+      ? matched.robots
+      : null;
+  const statusCode: 200 | 404 = known ? 200 : 404;
+  const meta = buildRouteSeoMetadata(pathname, baseUrl);
+  const jsonLd = known ? buildRouteJsonLd(normalizePathname(pathname), baseUrl) : null;
+
+  return {
+    html: injectHeadSeoTags(rawHtml, meta, jsonLd),
+    statusCode,
+    robotsHeader,
+  };
+}
+
 export function createServerApp(options: CreateServerAppOptions = {}): express.Express {
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
   const isProduction = nodeEnv === 'production';
+  const configuredAppUrl = options.appUrl ?? process.env.APP_URL;
   const distDir = path.resolve(options.distDir ?? path.resolve(process.cwd(), 'dist'));
   const allowedOrigins = buildAllowedOrigins({
-    appUrl: options.appUrl ?? process.env.APP_URL,
+    appUrl: configuredAppUrl,
     corsAllowedOrigins: options.corsAllowedOrigins ?? process.env.CORS_ALLOWED_ORIGINS,
     nodeEnv,
   });
@@ -90,8 +185,9 @@ export function createServerApp(options: CreateServerAppOptions = {}): express.E
     next();
   });
 
-  // Strict origin-aware CORS policy for API endpoints (no wildcard '*' on API routes)
+  // Strict origin-aware CORS policy + crawler protection for all API endpoints
   app.use('/api', (req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     const origin = req.headers.origin;
     if (origin && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -148,8 +244,93 @@ export function createServerApp(options: CreateServerAppOptions = {}): express.E
     });
   });
 
+  // Dynamic robots.txt aligned with crawlability best practices:
+  // disallow /api/ only so search engines can discover noindex directives on private HTML routes
+  app.get('/robots.txt', (req, res) => {
+    const baseUrl = resolvePublicBaseUrl(req, configuredAppUrl);
+    const lines = [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /api/',
+      '',
+      `Sitemap: ${baseUrl}/sitemap.xml`,
+      '',
+    ];
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.status(200).send(lines.join('\n'));
+  });
+
+  // Dynamic XML sitemap containing only existing public, indexable routes
+  app.get('/sitemap.xml', (req, res) => {
+    const baseUrl = resolvePublicBaseUrl(req, configuredAppUrl);
+    const urls = PUBLIC_INDEXABLE_ROUTES.map((routePath) => {
+      const loc = escapeXml(routePath === '/' ? `${baseUrl}/` : `${baseUrl}${routePath}`);
+      return `  <url>\n    <loc>${loc}</loc>\n  </url>`;
+    }).join('\n');
+    const xml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+      urls,
+      '</urlset>',
+      '',
+    ].join('\n');
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.status(200).send(xml);
+  });
+
   // Frontend delivery: Vite middleware in development, static dist/ bundle in production
   if (!isProduction && options.viteMiddleware) {
+    // Inject route-aware SEO metadata, JSON-LD, X-Robots-Tag, and true HTTP 404 before Vite's SPA fallback
+    app.use((req, res, next) => {
+      if (!isHtmlNavigationRequest(req)) {
+        next();
+        return;
+      }
+
+      const baseUrl = resolvePublicBaseUrl(req, configuredAppUrl);
+      const matched = matchAppRoute(req.path);
+      const known = isKnownRoutePath(req.path);
+      const robotsHeader = !known
+        ? 'noindex, nofollow'
+        : matched !== null && matched.robots !== 'index, follow'
+          ? matched.robots
+          : null;
+
+      if (robotsHeader) {
+        res.setHeader('X-Robots-Tag', robotsHeader);
+      }
+
+      if (!options.renderDevHtml) {
+        if (!known) {
+          res.status(404).setHeader('Content-Type', 'text/html; charset=utf-8');
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const meta = buildRouteSeoMetadata(req.path, baseUrl);
+          res.send(injectHeadSeoTags('<!doctype html><html><head></head><body><h1>404 — Page Not Found</h1></body></html>', meta, null));
+          return;
+        }
+        next();
+        return;
+      }
+
+      options
+        .renderDevHtml(req.originalUrl)
+        .then((rawHtml) => {
+          const rendered = renderSeoHtml(rawHtml, req.path, baseUrl);
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          if (req.method === 'HEAD') {
+            res.status(rendered.statusCode).end();
+            return;
+          }
+          res.status(rendered.statusCode).send(rendered.html);
+        })
+        .catch(next);
+    });
+
     app.use(options.viteMiddleware);
   } else if (isProduction && fs.existsSync(distDir)) {
     app.use(
@@ -169,7 +350,17 @@ export function createServerApp(options: CreateServerAppOptions = {}): express.E
         res.status(503).send('Production build not found. Run npm run build first.');
         return;
       }
-      res.sendFile(indexHtmlPath);
+
+      const baseUrl = resolvePublicBaseUrl(req, configuredAppUrl);
+      const rawHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
+      const rendered = renderSeoHtml(rawHtml, req.path, baseUrl);
+
+      if (rendered.robotsHeader) {
+        res.setHeader('X-Robots-Tag', rendered.robotsHeader);
+      }
+
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(rendered.statusCode).send(rendered.html);
     });
   }
 

@@ -9,6 +9,28 @@ import type { AddressInfo } from 'node:net';
 import { ApiHttpError, buildAllowedOrigins, createServerApp } from './app.ts';
 import type { VerifyTokenFn } from './firebaseAuth.ts';
 import type { FirestoreClient, FirestoreCommitWrite, FirestoreQueryOptions } from './firestoreRest.ts';
+import {
+  CURRENT_PRIVACY_VERSION,
+  CURRENT_TERMS_VERSION,
+  OFFICIAL_CONTACT_EMAIL,
+} from '../data/legalPolicies.ts';
+import {
+  evaluateSubscriptionEntitlements,
+  type SubscriptionStatus,
+} from '../lib/payments.ts';
+import { buildVirtualNumberDirectoryList } from '../lib/virtualNumbers.ts';
+import {
+  AIRTIME_DATA_FAQ_ITEMS,
+  VIRTUAL_NUMBERS_FAQ_ITEMS,
+} from '../data/servicePagesContent.ts';
+import {
+  GAMING_FAQ_ITEMS,
+  GIFT_CARDS_FAQ_ITEMS,
+  USA_ESIM_FAQ_ITEMS,
+  getGamingDemoProducts,
+  getGiftCardDemoProducts,
+  getUsaEsimDemoProducts,
+} from '../data/proProductPagesContent.ts';
 
 function createInMemoryFirestore(): FirestoreClient {
   const store = new Map<string, Record<string, unknown>>();
@@ -735,7 +757,8 @@ test('M4 catalog boundaries, supplier admin approval gate, prohibited-goods reje
       }>;
     };
     assert.equal(catalogStarterJson.effectivePlan, 'starter');
-    assert.equal(catalogStarterJson.products.length, 9);
+    assert.equal(catalogStarterJson.products.length, 8);
+    assert.equal(catalogStarterJson.products.some((p) => p.productId === 'prod-03'), false);
     assert.equal(catalogStarterJson.products.filter((p) => p.eligibleForCaller).length, 2);
     assert.equal(catalogStarterJson.products[0].contactEmail, undefined);
     assert.equal(catalogStarterJson.products[0].contactPhone, undefined);
@@ -750,13 +773,15 @@ test('M4 catalog boundaries, supplier admin approval gate, prohibited-goods reje
     const assistantProJson = (await assistantProRes.json()) as {
       planId: string;
       recommendations: Array<{
+        product: { productId: string };
         eligibleForPlan: boolean;
         recommendedSellingPriceKobo: number;
         estimatedGrossMarginKobo: number;
       }>;
     };
     assert.equal(assistantProJson.planId, 'pro');
-    assert.equal(assistantProJson.recommendations.filter((r) => r.eligibleForPlan).length, 9);
+    assert.equal(assistantProJson.recommendations.filter((r) => r.eligibleForPlan).length, 8);
+    assert.equal(assistantProJson.recommendations.some((r) => r.product.productId === 'prod-03'), false);
 
     // 2. Supplier registration starts in pending_review and blocks product submission until admin approves
     const regSupRes = await fetch(`${baseUrl}/api/v1/suppliers/register`, {
@@ -2722,7 +2747,7 @@ test('M9 Option A checkout enforcement, CODM Top-Ups, analytics overview, Smart 
   });
 });
 
-test('Social Media Services enforces Pro entitlement on backend, Starter can view only, and bots/fake engagement/guaranteed organic growth are blocked', async () => {
+test('Social Media Services blocks deferred catalog browsing, eligibility checks, and checkout for both Starter and Pro while blocking bots/fake engagement/guaranteed organic growth', async () => {
   const firestoreClient = createInMemoryFirestore();
   const app = createServerApp({
     nodeEnv: 'development',
@@ -2868,13 +2893,20 @@ test('Social Media Services enforces Pro entitlement on backend, Starter can vie
     assert.equal(compliantRes.status, 201);
     const approvedProdId = ((await compliantRes.json()) as { product: { productId: string } }).product.productId;
 
-    await fetch(`${baseUrl}/api/v1/admin/products/${approvedProdId}/review`, {
+    const adminActivateDeferredRes = await fetch(`${baseUrl}/api/v1/admin/products/${approvedProdId}/review`, {
       method: 'POST',
       headers: { Authorization: 'Bearer valid-admin', 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision: 'active', reviewNotes: 'Compliant service approved' }),
     });
+    assert.equal(adminActivateDeferredRes.status, 403);
+    const adminActivateDeferredBody = (await adminActivateDeferredRes.json()) as { error: { code: string } };
+    assert.equal(adminActivateDeferredBody.error.code, 'CATEGORY_DEFERRED');
 
-    // 3. Starter user CAN view Social media services in catalog (distinguishing demo vs approved supplier), but CANNOT purchase
+    // Simulate a pre-existing historical active deferred listing in Firestore to prove
+    // customer-facing browsing, eligible-check, and checkout remain blocked as defense in depth.
+    await firestoreClient.updateDocFields(`products/${approvedProdId}`, { status: 'active' });
+
+    // 3. Deferred Social media services (both demo prod-03 and dynamic listings) are excluded from customer-facing catalog API
     const starterCatalogRes = await fetch(
       `${baseUrl}/api/v1/catalog/products?category=${encodeURIComponent('Social media services')}`,
       { headers: { Authorization: 'Bearer valid-reseller-verified' } },
@@ -2883,46 +2915,56 @@ test('Social Media Services enforces Pro entitlement on backend, Starter can vie
     const starterCatJson = (await starterCatalogRes.json()) as {
       products: Array<{ productId: string; eligibleForCaller: boolean; isDemoData: boolean; subscriptionEligibility: string }>;
     };
-    const demoSocial = starterCatJson.products.find((p) => p.productId === 'prod-03');
-    const liveSocial = starterCatJson.products.find((p) => p.productId === approvedProdId);
-    assert.ok(demoSocial);
-    assert.equal(demoSocial.isDemoData, true);
-    assert.equal(demoSocial.eligibleForCaller, false);
-    assert.ok(liveSocial);
-    assert.equal(liveSocial.isDemoData, false);
-    assert.equal(liveSocial.eligibleForCaller, false);
-    assert.equal(liveSocial.subscriptionEligibility, 'pro_only');
+    assert.deepEqual(starterCatJson.products, []);
 
-    const starterEligibleBlock = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
+    // 4. Both Starter AND Pro are rejected with 403 CATEGORY_DEFERRED without leaking product/supplier details
+    for (const [label, token, storeId] of [
+      ['Starter', 'valid-reseller-verified', 'uid-reseller-1'],
+      ['Pro', 'valid-other-verified', 'uid-reseller-2'],
+    ] as const) {
+      const eligibleBlock = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ productId: approvedProdId }),
+      });
+      assert.equal(eligibleBlock.status, 403, `Expected 403 on eligible-check for ${label}`);
+      const eligibleBody = (await eligibleBlock.json()) as { error: { code: string; message: string } };
+      assert.equal(eligibleBody.error.code, 'CATEGORY_DEFERRED');
+      assert.equal(/social|partner|campaign|prod-03/i.test(eligibleBody.error.message), false);
+
+      const checkoutBlock = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storeId, productId: approvedProdId, quantity: 1 }),
+      });
+      assert.equal(checkoutBlock.status, 403, `Expected 403 on checkout for ${label}`);
+      const checkoutBody = (await checkoutBlock.json()) as { error: { code: string; message: string } };
+      assert.equal(checkoutBody.error.code, 'CATEGORY_DEFERRED');
+      assert.equal(/social|partner|campaign|prod-03/i.test(checkoutBody.error.message), false);
+    }
+
+    // 5. Pro store draft also strips deferred prod-03
+    const proDraftRes = await fetch(`${baseUrl}/api/v1/stores/my-draft`, {
+      headers: { Authorization: 'Bearer valid-other-verified' },
+    });
+    assert.equal(proDraftRes.status, 200);
+    const proDraftJson = (await proDraftRes.json()) as { storeDraft: { selectedProductIds: string[] } };
+    assert.deepEqual(proDraftJson.storeDraft.selectedProductIds, ['prod-01']);
+
+    // 6. Eligible products continue to pass for Starter (prod-01) and Pro (prod-04)
+    const starterOk = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
       method: 'POST',
       headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ productId: approvedProdId }),
+      body: JSON.stringify({ productId: 'prod-01' }),
     });
-    assert.equal(starterEligibleBlock.status, 403);
-    assert.equal(((await starterEligibleBlock.json()) as { error: { code: string } }).error.code, 'PRO_PLAN_REQUIRED');
+    assert.equal(starterOk.status, 200);
 
-    const starterCheckoutBlock = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ storeId: 'uid-reseller-1', productId: approvedProdId, quantity: 1 }),
-    });
-    assert.equal(starterCheckoutBlock.status, 403);
-    assert.equal(((await starterCheckoutBlock.json()) as { error: { code: string } }).error.code, 'PRO_PLAN_REQUIRED');
-
-    // 4. Pro user CAN check eligibility and checkout approved Social Media Services
-    const proEligibleOk = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
+    const proOk = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
       method: 'POST',
       headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ productId: approvedProdId }),
+      body: JSON.stringify({ productId: 'prod-04' }),
     });
-    assert.equal(proEligibleOk.status, 200);
-
-    const proCheckoutOk = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ storeId: 'uid-reseller-2', productId: approvedProdId, quantity: 1 }),
-    });
-    assert.equal(proCheckoutOk.status, 201);
+    assert.equal(proOk.status, 200);
   });
 });
 
@@ -3921,6 +3963,1152 @@ test('M11 Phase 1: unified /admins/{uid} RBAC, supplier approval enforcement, su
   assert.ok(rulesText.includes("!incoming().action.matches('^(admin|platform|system|ledger_admin)_.*')"));
   assert.ok(rulesText.includes("get(/databases/$(database)/documents/suppliers/$(existing().supplierId)).data.approvalStatus == 'approved'"));
 });
+
+test('Phase 1 & 2 SEO: robots.txt crawlability, sitemap.xml, metadata, canonicals, JSON-LD, X-Robots-Tag, and HTTP 404', async () => {
+  const tempDist = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-seo-dist-'));
+  fs.writeFileSync(
+    path.join(tempDist, 'index.html'),
+    '<!doctype html><html><head><title>Old Title</title><meta name="description" content="Old" /><meta property="og:title" content="Old OG" /><meta name="twitter:card" content="summary" /></head><body>SPA_OK</body></html>',
+  );
+  fs.writeFileSync(path.join(tempDist, 'asset.txt'), 'ASSET_OK');
+
+  try {
+    const app = createServerApp({
+      nodeEnv: 'production',
+      appUrl: 'https://hustlehub.example',
+      distDir: tempDist,
+    });
+
+    await withTestServer(app, async (baseUrl) => {
+      // 1. Stage 1: robots.txt keeps Disallow: /api/ and allows private HTML routes so crawlers can read noindex
+      const robotsRes = await fetch(`${baseUrl}/robots.txt`);
+      assert.equal(robotsRes.status, 200);
+      assert.match(robotsRes.headers.get('content-type') ?? '', /^text\/plain/i);
+      const robotsText = await robotsRes.text();
+      assert.match(robotsText, /User-agent:\s*\*/);
+      assert.match(robotsText, /Allow:\s*\//);
+      assert.match(robotsText, /Disallow:\s*\/api\//);
+      for (const privateHtmlPath of [
+        '/login',
+        '/signup',
+        '/verify-email',
+        '/forgot-password',
+        '/reset-password',
+        '/onboarding',
+        '/checkout',
+        '/dashboard',
+        '/store-builder',
+        '/marketplace',
+        '/orders',
+        '/admin',
+      ]) {
+        assert.equal(
+          new RegExp(`Disallow:\\s*${privateHtmlPath}\\b`).test(robotsText),
+          false,
+          `robots.txt must not block ${privateHtmlPath} so noindex can be discovered`,
+        );
+      }
+      assert.match(robotsText, /Sitemap:\s*https:\/\/hustlehub\.example\/sitemap\.xml/);
+
+      // 2. sitemap.xml contains only public indexable routes (10 Phase 3A–3D public routes)
+      const sitemapRes = await fetch(`${baseUrl}/sitemap.xml`);
+      assert.equal(sitemapRes.status, 200);
+      assert.match(sitemapRes.headers.get('content-type') ?? '', /xml/i);
+      const sitemapText = await sitemapRes.text();
+      assert.match(sitemapText, /<urlset\b/);
+      for (const expectedLoc of [
+        'https://hustlehub.example/',
+        'https://hustlehub.example/pricing',
+        'https://hustlehub.example/about',
+        'https://hustlehub.example/help',
+        'https://hustlehub.example/contact',
+        'https://hustlehub.example/virtual-numbers',
+        'https://hustlehub.example/airtime-data',
+        'https://hustlehub.example/gift-cards',
+        'https://hustlehub.example/gaming',
+        'https://hustlehub.example/usa-esim',
+      ]) {
+        assert.match(sitemapText, new RegExp(`<loc>${expectedLoc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</loc>`));
+      }
+      assert.equal((sitemapText.match(/<url>/g) ?? []).length, 10);
+      for (const excluded of [
+        '/terms',
+        '/privacy',
+        '/refund-policy',
+        '/acceptable-use',
+        '/social-media-services',
+        '/login',
+        '/signup',
+        '/dashboard',
+        '/admin',
+        '/checkout',
+        '/marketplace',
+        '/orders',
+        '/api',
+      ]) {
+        assert.equal(sitemapText.includes(excluded), false, `sitemap.xml must exclude ${excluded}`);
+      }
+
+      // 3. Homepage stays indexable with deduplicated metadata, canonical URL (stripping tracking query params), OG/Twitter cards, and valid JSON-LD
+      const homeRes = await fetch(`${baseUrl}/?utm_source=test&fbclid=123`);
+      assert.equal(homeRes.status, 200);
+      assert.equal(homeRes.headers.get('x-robots-tag'), null);
+      const homeHtml = await homeRes.text();
+      assert.match(homeHtml, /SPA_OK/);
+      assert.equal((homeHtml.match(/<title>/gi) ?? []).length, 1);
+      assert.equal((homeHtml.match(/name="description"/gi) ?? []).length, 1);
+      assert.equal((homeHtml.match(/rel="canonical"/gi) ?? []).length, 1);
+      assert.equal((homeHtml.match(/property="og:title"/gi) ?? []).length, 1);
+      assert.equal((homeHtml.match(/name="twitter:card"/gi) ?? []).length, 1);
+      assert.match(homeHtml, /<meta name="robots" content="index, follow"\s*\/>/);
+      assert.match(homeHtml, /<link rel="canonical" href="https:\/\/hustlehub\.example\/"\s*\/>/);
+      assert.match(homeHtml, /<meta property="og:url" content="https:\/\/hustlehub\.example\/"\s*\/>/);
+      assert.match(homeHtml, /<meta property="og:image" content="https:\/\/hustlehub\.example\/og-image\.png"\s*\/>/);
+      assert.match(homeHtml, /<meta name="twitter:card" content="summary_large_image"\s*\/>/);
+      assert.match(homeHtml, /<meta name="twitter:image" content="https:\/\/hustlehub\.example\/og-image\.png"\s*\/>/);
+      assert.equal(homeHtml.includes('utm_source'), false);
+      assert.equal(homeHtml.includes('fbclid'), false);
+
+      // Parse and validate Schema.org JSON-LD graph
+      const jsonLdMatch = homeHtml.match(/<script id="hh-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/);
+      assert.ok(jsonLdMatch, 'Expected JSON-LD script on homepage');
+      const parsed = JSON.parse(jsonLdMatch[1]) as {
+        '@graph': Array<Record<string, unknown>>;
+      };
+      const types = parsed['@graph'].map((n) => n['@type']);
+      assert.ok(types.includes('Organization'));
+      assert.ok(types.includes('WebSite'));
+      assert.ok(types.includes('SoftwareApplication'));
+      assert.ok(types.includes('FAQPage'));
+      const software = parsed['@graph'].find((n) => n['@type'] === 'SoftwareApplication') as {
+        offers: Array<{ price: string; priceCurrency: string; description: string }>;
+        aggregateRating?: unknown;
+      };
+      assert.equal(software.aggregateRating, undefined);
+      assert.equal(software.offers.length, 2);
+      assert.equal(software.offers[0].price, '5000');
+      assert.equal(software.offers[0].priceCurrency, 'NGN');
+      assert.match(software.offers[0].description, /₦4,250/);
+      assert.equal(software.offers[1].price, '18000');
+      assert.equal(software.offers[1].priceCurrency, 'NGN');
+      assert.match(software.offers[1].description, /₦15,300/);
+      const faq = parsed['@graph'].find((n) => n['@type'] === 'FAQPage') as {
+        mainEntity: Array<{ '@type': string; name: string; acceptedAnswer: { text: string } }>;
+      };
+      assert.equal(faq.mainEntity.length, 7);
+
+      // 4. Static assets still serve cleanly with HTTP 200
+      const assetRes = await fetch(`${baseUrl}/asset.txt`);
+      assert.equal(assetRes.status, 200);
+      assert.equal(await assetRes.text(), 'ASSET_OK');
+
+      // 5. Private, auth, admin, and tracking-link orders routes return 200 with noindex, nofollow, NO canonical, NO og:url, NO JSON-LD
+      for (const privatePath of ['/login', '/dashboard', '/admin', '/orders?store=alpha-store&trk=tok-1']) {
+        const privRes = await fetch(`${baseUrl}${privatePath}`);
+        assert.equal(privRes.status, 200, `Expected 200 for ${privatePath}`);
+        assert.equal(privRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+        const privHtml = await privRes.text();
+        assert.match(privHtml, /<meta name="robots" content="noindex, nofollow"\s*\/>/);
+        assert.equal(privHtml.includes('rel="canonical"'), false);
+        assert.equal(privHtml.includes('property="og:url"'), false);
+        assert.equal(privHtml.includes('id="hh-jsonld"'), false);
+      }
+
+      // 6. All /api responses (200 and 404 JSON) carry X-Robots-Tag: noindex, nofollow
+      const apiHealthRes = await fetch(`${baseUrl}/api/v1/health`);
+      assert.equal(apiHealthRes.status, 200);
+      assert.equal(apiHealthRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+
+      const apiNotFoundRes = await fetch(`${baseUrl}/api/v1/does-not-exist`);
+      assert.equal(apiNotFoundRes.status, 404);
+      assert.equal(apiNotFoundRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+      assert.match(apiNotFoundRes.headers.get('content-type') ?? '', /application\/json/i);
+
+      // 7. Unknown non-API routes return true HTTP 404 with noindex, nofollow and no canonical
+      const unknownRes = await fetch(`${baseUrl}/nonexistent-route`);
+      assert.equal(unknownRes.status, 404);
+      assert.equal(unknownRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+      const unknownHtml = await unknownRes.text();
+      assert.match(unknownHtml, /SPA_OK/);
+      assert.match(unknownHtml, /<meta name="robots" content="noindex, nofollow"\s*\/>/);
+      assert.equal(unknownHtml.includes('rel="canonical"'), false);
+    });
+  } finally {
+    fs.rmSync(tempDist, { recursive: true, force: true });
+  }
+
+  // 8. Static check: public MarketingFooter does not expose /admin or stale Milestone 1.3 copy
+  const footerSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/layout/MarketingFooter.tsx'),
+    'utf-8',
+  );
+  assert.equal(footerSource.includes('to="/admin"'), false);
+  assert.equal(footerSource.includes('Milestone 1.3'), false);
+});
+
+test('Phase 3A: /pricing, /about, /help SEO metadata, JSON-LD graphs, internal links, and outdated copy cleanup', async () => {
+  const tempDist = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-phase3a-dist-'));
+  fs.writeFileSync(
+    path.join(tempDist, 'index.html'),
+    '<!doctype html><html><head><title>Placeholder</title></head><body>SPA_OK</body></html>',
+  );
+
+  try {
+    const app = createServerApp({
+      nodeEnv: 'production',
+      appUrl: 'https://hustlehub.example',
+      distDir: tempDist,
+    });
+
+    await withTestServer(app, async (baseUrl) => {
+      const seenTitles = new Set<string>();
+      const seenDescriptions = new Set<string>();
+
+      const expectations: Array<{
+        route: string;
+        query: string;
+        expectedTypes: string[];
+      }> = [
+        {
+          route: '/',
+          query: '',
+          expectedTypes: ['Organization', 'WebSite', 'SoftwareApplication', 'FAQPage'],
+        },
+        {
+          route: '/pricing',
+          query: '?utm_source=test',
+          expectedTypes: ['Organization', 'BreadcrumbList', 'WebPage', 'SoftwareApplication', 'FAQPage'],
+        },
+        {
+          route: '/about',
+          query: '?ref=footer',
+          expectedTypes: ['Organization', 'BreadcrumbList', 'AboutPage'],
+        },
+        {
+          route: '/help',
+          query: '?topic=fees',
+          expectedTypes: ['Organization', 'BreadcrumbList', 'FAQPage'],
+        },
+      ];
+
+      for (const item of expectations) {
+        const res = await fetch(`${baseUrl}${item.route}${item.query}`);
+        assert.equal(res.status, 200, `Expected 200 for ${item.route}`);
+        assert.equal(res.headers.get('x-robots-tag'), null);
+        const html = await res.text();
+        assert.match(html, /<meta name="robots" content="index, follow"\s*\/>/);
+
+        const expectedCanonical = `https://hustlehub.example${item.route === '/' ? '/' : item.route}`;
+        assert.match(
+          html,
+          new RegExp(`<link rel="canonical" href="${expectedCanonical.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*\\/>`),
+        );
+        assert.match(
+          html,
+          new RegExp(`<meta property="og:url" content="${expectedCanonical.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*\\/>`),
+        );
+        assert.match(html, /<meta name="twitter:card" content="summary_large_image"\s*\/>/);
+        assert.equal(html.includes('utm_source'), false);
+
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/);
+        const descMatch = html.match(/<meta name="description" content="([^"]+)"/);
+        assert.ok(titleMatch && descMatch);
+        assert.equal(seenTitles.has(titleMatch[1]), false, `Duplicate title on ${item.route}`);
+        assert.equal(
+          seenDescriptions.has(descMatch[1]),
+          false,
+          `Duplicate description on ${item.route}`,
+        );
+        seenTitles.add(titleMatch[1]);
+        seenDescriptions.add(descMatch[1]);
+
+        const jsonLdMatch = html.match(/<script id="hh-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/);
+        assert.ok(jsonLdMatch, `Missing JSON-LD on ${item.route}`);
+        const parsed = JSON.parse(jsonLdMatch[1]) as { '@graph': Array<Record<string, unknown>> };
+        const graphTypes = parsed['@graph'].map((node) => String(node['@type']));
+        for (const expectedType of item.expectedTypes) {
+          assert.ok(
+            graphTypes.includes(expectedType),
+            `Expected ${expectedType} in JSON-LD on ${item.route}, got ${graphTypes.join(', ')}`,
+          );
+        }
+
+        if (item.route === '/pricing') {
+          const software = parsed['@graph'].find((n) => n['@type'] === 'SoftwareApplication') as {
+            offers: Array<{ price: string; priceCurrency: string }>;
+          };
+          assert.equal(software.offers[0].price, '5000');
+          assert.equal(software.offers[1].price, '18000');
+        }
+        if (item.route === '/help') {
+          const faq = parsed['@graph'].find((n) => n['@type'] === 'FAQPage') as {
+            mainEntity: Array<unknown>;
+          };
+          assert.equal(faq.mainEntity.length, 22);
+        }
+      }
+    });
+  } finally {
+    fs.rmSync(tempDist, { recursive: true, force: true });
+  }
+
+  // Verify outdated copy removed from all 4 Phase 3A files and 2.5% fee accuracy in mockCatalog
+  for (const relPath of [
+    'src/data/landingContent.ts',
+    'src/data/mockCatalog.ts',
+    'src/components/landing/SmartProfitShowcase.tsx',
+    'src/components/landing/SupplierMarketplaceSection.tsx',
+  ]) {
+    const content = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+    assert.equal(/Milestone 1\b/i.test(content), false, `Found stale Milestone 1 in ${relPath}`);
+    assert.equal(
+      /Placeholder Pricing|Pricing TBA|Estimated Platform Fee \(5%\)/i.test(content),
+      false,
+      `Found stale pricing/fee copy in ${relPath}`,
+    );
+  }
+  const catalogSource = fs.readFileSync(path.resolve(process.cwd(), 'src/data/mockCatalog.ts'), 'utf-8');
+  assert.match(catalogSource, /Platform Fee \(2\.5%\)/);
+  assert.match(catalogSource, /-\$0\.60/);
+  assert.match(catalogSource, /\+\$7\.40/);
+});
+
+test('Phase 3B/3C keeps legal drafts noindex, follow while /contact stays indexable with honest copy', async () => {
+  const tempDist = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-phase3b-'));
+  fs.writeFileSync(
+    path.join(tempDist, 'index.html'),
+    '<!doctype html><html><head><title>Placeholder</title></head><body>SPA_OK</body></html>',
+  );
+
+  try {
+    const app = createServerApp({
+      nodeEnv: 'production',
+      appUrl: 'https://hustlehub.example',
+      distDir: tempDist,
+    });
+
+    await withTestServer(app, async (baseUrl) => {
+      const seenTitles = new Set<string>();
+      const seenDescriptions = new Set<string>();
+      const draftRoutes = [
+        { route: '/terms', query: '?utm_source=legal' },
+        { route: '/privacy', query: '?section=ndpa' },
+        { route: '/refund-policy', query: '?ref=footer' },
+        { route: '/acceptable-use', query: '?ref=signup' },
+      ];
+
+      for (const item of draftRoutes) {
+        const res = await fetch(`${baseUrl}${item.route}${item.query}`);
+        assert.equal(res.status, 200, `Expected 200 for ${item.route}`);
+        assert.equal(res.headers.get('x-robots-tag'), 'noindex, follow');
+        const html = await res.text();
+        assert.match(html, /<meta name="robots" content="noindex, follow"\s*\/>/);
+        assert.equal(/rel="canonical"/i.test(html), false, `Draft ${item.route} must not emit canonical`);
+        assert.equal(html.includes('id="hh-jsonld"'), false, `Draft ${item.route} must not emit JSON-LD`);
+        assert.equal(html.includes(item.query), false);
+
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/);
+        const descMatch = html.match(/<meta name="description" content="([^"]+)"\s*\/>/);
+        assert.ok(titleMatch && titleMatch[1].length > 10);
+        assert.ok(descMatch && descMatch[1].length > 40);
+        assert.equal(seenTitles.has(titleMatch[1]), false, `Duplicate title on ${item.route}`);
+        assert.equal(seenDescriptions.has(descMatch[1]), false, `Duplicate description on ${item.route}`);
+        seenTitles.add(titleMatch[1]);
+        seenDescriptions.add(descMatch[1]);
+      }
+
+      const contactRes = await fetch(`${baseUrl}/contact?topic=support`);
+      assert.equal(contactRes.status, 200);
+      assert.equal(contactRes.headers.get('x-robots-tag'), null);
+      const contactHtml = await contactRes.text();
+      assert.match(contactHtml, /<meta name="robots" content="index, follow"\s*\/>/);
+      assert.match(contactHtml, /<link rel="canonical" href="https:\/\/hustlehub\.example\/contact"\s*\/>/);
+      assert.equal(contactHtml.includes('?topic=support'), false);
+
+      const contactJsonLdMatch = contactHtml.match(
+        /<script id="hh-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/,
+      );
+      assert.ok(contactJsonLdMatch, 'Missing JSON-LD on /contact');
+      const parsed = JSON.parse(contactJsonLdMatch[1]) as { '@graph': Array<Record<string, unknown>> };
+      const graphTypes = parsed['@graph'].map((node) => node['@type']);
+      for (const expectedType of ['Organization', 'BreadcrumbList', 'ContactPage']) {
+        assert.ok(graphTypes.includes(expectedType), `Expected ${expectedType} on /contact`);
+      }
+      const contactNode = parsed['@graph'].find((n) => n['@type'] === 'ContactPage') as {
+        mainEntity: { email: string; telephone?: string; address?: unknown };
+      };
+      assert.equal(contactNode.mainEntity.email, OFFICIAL_CONTACT_EMAIL);
+      assert.equal(contactNode.mainEntity.telephone, undefined);
+      assert.equal(contactNode.mainEntity.address, undefined);
+    });
+  } finally {
+    fs.rmSync(tempDist, { recursive: true, force: true });
+  }
+
+  for (const relPath of [
+    'src/pages/TermsPage.tsx',
+    'src/pages/PrivacyPage.tsx',
+    'src/pages/RefundPolicyPage.tsx',
+    'src/pages/AcceptableUsePage.tsx',
+    'src/pages/ContactPage.tsx',
+    'src/data/legalPolicies.ts',
+  ]) {
+    const content = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+    assert.equal(/Milestone 1\b/i.test(content), false, `Unexpected Milestone 1 in ${relPath}`);
+    assert.equal(/\bRC[-\s]?\d{4,}\b|\bCAC\s*(No|Number|#)/i.test(content), false, `Fabricated RC/CAC in ${relPath}`);
+    assert.equal(/WhatsApp|support@hustlehub\.app|\+234\s?\d{3}/i.test(content), false, `Unauthorized contact detail in ${relPath}`);
+  }
+  const contactSource = fs.readFileSync(path.resolve(process.cwd(), 'src/pages/ContactPage.tsx'), 'utf-8');
+  assert.equal(/<form\b/i.test(contactSource), false, 'ContactPage must not contain a fake form');
+
+  const rulesSource = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf-8');
+  assert.match(rulesSource, /match \/policyAcceptances\/\{acceptanceId\}/);
+  assert.match(rulesSource, /cancelAtPeriodEnd/);
+});
+
+test('Phase 3B persists durable signup policy acceptance records and validates policy versions', async () => {
+  const firestoreClient = createInMemoryFirestore();
+  const app = createServerApp({
+    nodeEnv: 'development',
+    verifyToken: mockVerifyToken,
+    firestoreClient,
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    // Rejects acceptedTerms: false
+    const rejectedTerms = await fetch(`${baseUrl}/api/v1/auth/register-profile`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-unverified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fullName: 'New User', acceptedTerms: false }),
+    });
+    assert.equal(rejectedTerms.status, 400);
+
+    // Rejects stale/mismatched policy versions
+    const staleVersion = await fetch(`${baseUrl}/api/v1/auth/register-profile`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-unverified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fullName: 'New User',
+        acceptedTerms: true,
+        termsVersion: 'old-version-0',
+        privacyPolicyVersion: CURRENT_PRIVACY_VERSION,
+      }),
+    });
+    assert.equal(staleVersion.status, 400);
+    const staleBody = (await staleVersion.json()) as { error?: { code?: string } };
+    assert.equal(staleBody.error?.code, 'INVALID_TERMS_VERSION');
+
+    // Accepts valid unverified signup and persists durable policyAcceptances record
+    const okRes = await fetch(`${baseUrl}/api/v1/auth/register-profile`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-unverified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fullName: 'New User',
+        acceptedTerms: true,
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyPolicyVersion: CURRENT_PRIVACY_VERSION,
+        acceptanceSource: 'signup_email',
+      }),
+    });
+    assert.equal(okRes.status, 201);
+    const okBody = (await okRes.json()) as {
+      created: boolean;
+      policyAcceptance: {
+        acceptanceId: string;
+        uid: string;
+        termsVersion: string;
+        privacyPolicyVersion: string;
+        explicitAcceptance: boolean;
+        source: string;
+        acceptedAt: string;
+      };
+    };
+    assert.equal(okBody.created, true);
+    assert.equal(okBody.policyAcceptance.uid, 'uid-unverified-1');
+    assert.equal(okBody.policyAcceptance.termsVersion, CURRENT_TERMS_VERSION);
+    assert.equal(okBody.policyAcceptance.privacyPolicyVersion, CURRENT_PRIVACY_VERSION);
+    assert.equal(okBody.policyAcceptance.explicitAcceptance, true);
+    assert.equal(okBody.policyAcceptance.source, 'signup_email');
+    assert.ok(okBody.policyAcceptance.acceptedAt);
+
+    // GET /auth/me surfaces the latest durable acceptance record
+    const meRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: 'Bearer valid-unverified' },
+    });
+    assert.equal(meRes.status, 200);
+    const meBody = (await meRes.json()) as {
+      policyAcceptance: { acceptanceId: string; termsVersion: string } | null;
+    };
+    assert.equal(meBody.policyAcceptance?.acceptanceId, okBody.policyAcceptance.acceptanceId);
+    assert.equal(meBody.policyAcceptance?.termsVersion, CURRENT_TERMS_VERSION);
+
+    // Re-calling register-profile preserves existing account idempotently without duplicating acceptance records
+    const replayRes = await fetch(`${baseUrl}/api/v1/auth/register-profile`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-unverified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fullName: 'New User',
+        acceptedTerms: true,
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyPolicyVersion: CURRENT_PRIVACY_VERSION,
+      }),
+    });
+    assert.equal(replayRes.status, 200);
+    const replayBody = (await replayRes.json()) as {
+      created: boolean;
+      policyAcceptance: { acceptanceId: string };
+    };
+    assert.equal(replayBody.created, false);
+    assert.equal(replayBody.policyAcceptance.acceptanceId, okBody.policyAcceptance.acceptanceId);
+  });
+});
+
+test('Phase 3B supports idempotent period-end subscription cancellation while preserving access until expiresAt and billing records', async () => {
+  const firestoreClient = createInMemoryFirestore();
+  const app = createServerApp({
+    nodeEnv: 'development',
+    verifyToken: mockVerifyToken,
+    firestoreClient,
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    // 1. Register verified reseller
+    await fetch(`${baseUrl}/api/v1/auth/register-profile`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-reseller-verified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fullName: 'Kemi Adeyemi',
+        acceptedTerms: true,
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyPolicyVersion: CURRENT_PRIVACY_VERSION,
+        acceptanceSource: 'signup_google',
+      }),
+    });
+
+    // 2. Cancelling with no subscription returns 404
+    const missingCancel = await fetch(`${baseUrl}/api/v1/subscriptions/cancel`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-reseller-verified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingCancel.status, 404);
+
+    // 3. Initiate and verify a paid sandbox Pro subscription
+    const initRes = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-reseller-verified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        planId: 'pro',
+        billingPeriod: 'monthly',
+        channel: 'bank_transfer',
+        idempotencyKey: 'cancel-test-init-1',
+      }),
+    });
+    assert.equal(initRes.status, 201);
+    const initBody = (await initRes.json()) as { payment: { reference: string } };
+    const paymentRef = initBody.payment.reference;
+
+    const verifyRes = await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-reseller-verified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ reference: paymentRef, simulatedOutcome: 'success' }),
+    });
+    assert.equal(verifyRes.status, 200);
+
+    // 4. Cancel renewal — keeps status=active and paid entitlements until expiresAt, no refund issued
+    const cancelRes = await fetch(`${baseUrl}/api/v1/subscriptions/cancel`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-reseller-verified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ reason: 'Testing period-end cancellation' }),
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelBody = (await cancelRes.json()) as {
+      idempotent: boolean;
+      alreadyCancelled: boolean;
+      refundIssued: boolean;
+      subscription: {
+        status: SubscriptionStatus;
+        cancelAtPeriodEnd: boolean;
+        cancelledAt: string;
+        expiresAt: string;
+        lastPaymentRef: string;
+      };
+      entitlements: {
+        effectiveStatus: string;
+        cancelAtPeriodEnd: boolean;
+        canAccessProCategories: boolean;
+        canCreateNewSales: boolean;
+      };
+    };
+    assert.equal(cancelBody.idempotent, false);
+    assert.equal(cancelBody.alreadyCancelled, false);
+    assert.equal(cancelBody.refundIssued, false);
+    assert.equal(cancelBody.subscription.status, 'active');
+    assert.equal(cancelBody.subscription.cancelAtPeriodEnd, true);
+    assert.equal(cancelBody.subscription.lastPaymentRef, paymentRef);
+    assert.equal(cancelBody.entitlements.effectiveStatus, 'active');
+    assert.equal(cancelBody.entitlements.cancelAtPeriodEnd, true);
+    assert.equal(cancelBody.entitlements.canAccessProCategories, true);
+    assert.equal(cancelBody.entitlements.canCreateNewSales, true);
+
+    const originalCancelledAt = cancelBody.subscription.cancelledAt;
+    assert.ok(originalCancelledAt);
+
+    // 5. Repeated cancellation is idempotent and does not overwrite original cancelledAt
+    const replayCancel = await fetch(`${baseUrl}/api/v1/subscriptions/cancel`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer valid-reseller-verified',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ reason: 'Second attempt' }),
+    });
+    assert.equal(replayCancel.status, 200);
+    const replayBody = (await replayCancel.json()) as {
+      idempotent: boolean;
+      alreadyCancelled: boolean;
+      subscription: { cancelledAt: string; status: string };
+    };
+    assert.equal(replayBody.idempotent, true);
+    assert.equal(replayBody.alreadyCancelled, true);
+    assert.equal(replayBody.subscription.cancelledAt, originalCancelledAt);
+    assert.equal(replayBody.subscription.status, 'active');
+
+    // 6. Payment history & subscription record remain completely preserved
+    const histRes = await fetch(`${baseUrl}/api/v1/payments/history`, {
+      headers: { Authorization: 'Bearer valid-reseller-verified' },
+    });
+    assert.equal(histRes.status, 200);
+    const histBody = (await histRes.json()) as { payments: Array<{ reference: string; status: string }> };
+    assert.ok(histBody.payments.some((p) => p.reference === paymentRef && p.status === 'successful'));
+
+    // 7. After expiresAt, entitlements deny new sales while keeping existing orders readable
+    const afterExpiry = evaluateSubscriptionEntitlements(
+      cancelBody.subscription,
+      Date.parse(cancelBody.subscription.expiresAt) + 1000,
+    );
+    assert.equal(afterExpiry.effectiveStatus, 'cancelled');
+    assert.equal(afterExpiry.canCreateNewSales, false);
+    assert.equal(afterExpiry.canReadExistingOrders, true);
+
+    // 8. Audit log was recorded
+    const auditRows = await firestoreClient.runQuery(
+      { collectionId: 'auditLogs', limit: 50 },
+      'valid-admin',
+    );
+    assert.ok(
+      auditRows.some(
+        (r) => r.data.action === 'subscription_cancelled' && r.data.actorUid === 'uid-reseller-1',
+      ),
+    );
+  });
+});
+
+test('Phase 3C serves indexable SEO/JSON-LD on /virtual-numbers and /airtime-data with honest supplier state and clean support email', async () => {
+  const tempDist = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-phase3c-'));
+  fs.writeFileSync(
+    path.join(tempDist, 'index.html'),
+    '<!doctype html><html><head><title>Placeholder</title></head><body>SPA_OK</body></html>',
+  );
+
+  try {
+    const app = createServerApp({
+      nodeEnv: 'production',
+      appUrl: 'https://hustlehub.example',
+      distDir: tempDist,
+    });
+
+    await withTestServer(app, async (baseUrl) => {
+      const seenTitles = new Set<string>();
+      const seenDescriptions = new Set<string>();
+      const routes = [
+        { route: '/virtual-numbers', query: '?country=NG&utm_source=test', faqCount: VIRTUAL_NUMBERS_FAQ_ITEMS.length },
+        { route: '/airtime-data', query: '?network=mtn&ref=home', faqCount: AIRTIME_DATA_FAQ_ITEMS.length },
+      ];
+
+      for (const item of routes) {
+        const res = await fetch(`${baseUrl}${item.route}${item.query}`);
+        assert.equal(res.status, 200, `Expected 200 for ${item.route}`);
+        assert.equal(res.headers.get('x-robots-tag'), null);
+        const html = await res.text();
+        assert.match(html, /<meta name="robots" content="index, follow"\s*\/>/);
+        assert.match(
+          html,
+          new RegExp(`<link rel="canonical" href="https://hustlehub\\.example${item.route}"\\s*/>`),
+        );
+        assert.equal(html.includes(item.query), false);
+
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/);
+        const descMatch = html.match(/<meta name="description" content="([^"]+)"\s*\/>/);
+        assert.ok(titleMatch && titleMatch[1].length > 10);
+        assert.ok(descMatch && descMatch[1].length > 40);
+        assert.equal(seenTitles.has(titleMatch[1]), false);
+        assert.equal(seenDescriptions.has(descMatch[1]), false);
+        seenTitles.add(titleMatch[1]);
+        seenDescriptions.add(descMatch[1]);
+
+        const jsonLdMatch = html.match(
+          /<script id="hh-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/,
+        );
+        assert.ok(jsonLdMatch, `Missing JSON-LD on ${item.route}`);
+        const rawJsonLd = jsonLdMatch[1];
+        assert.equal(/aggregateRating|"review"/i.test(rawJsonLd), false, `No fake ratings/reviews on ${item.route}`);
+        const parsed = JSON.parse(rawJsonLd) as { '@graph': Array<Record<string, unknown>> };
+        const graphTypes = parsed['@graph'].map((node) => node['@type']);
+        for (const expectedType of ['Organization', 'BreadcrumbList', 'WebPage', 'Service', 'FAQPage']) {
+          assert.ok(graphTypes.includes(expectedType), `Expected ${expectedType} on ${item.route}`);
+        }
+        const faqNode = parsed['@graph'].find((n) => n['@type'] === 'FAQPage') as {
+          mainEntity: unknown[];
+        };
+        assert.equal(faqNode.mainEntity.length, item.faqCount);
+      }
+    });
+  } finally {
+    fs.rmSync(tempDist, { recursive: true, force: true });
+  }
+
+  // Verify dynamic virtual-number directory counts match actual repo truth (138 total, 10 demo, 128 pending)
+  const directory = buildVirtualNumberDirectoryList({ includeSupplierCostForReseller: false });
+  assert.equal(directory.length, 138);
+  assert.equal(directory.filter((c) => c.isDemoSeedCorridor).length, 10);
+  assert.equal(
+    directory.filter((c) => c.overallAvailability === 'supplier_integration_pending').length,
+    128,
+  );
+
+  // Verify CustomerOrdersPage no longer contains the outdated support email fallback
+  const customerOrdersSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/pages/CustomerOrdersPage.tsx'),
+    'utf-8',
+  );
+  assert.equal(customerOrdersSource.includes('support@hustlehub.app'), false);
+  assert.match(customerOrdersSource, /OFFICIAL_CONTACT_EMAIL/);
+
+  // Verify Phase 3C files contain accurate pricing/fee copy and no unsupported claims
+  for (const relPath of [
+    'src/data/servicePagesContent.ts',
+    'src/pages/VirtualNumbersPage.tsx',
+    'src/pages/AirtimeDataPage.tsx',
+  ]) {
+    const content = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+    assert.equal(/Milestone 1\b/i.test(content), false, `Unexpected Milestone 1 in ${relPath}`);
+    assert.equal(/support@hustlehub\.app/i.test(content), false, `Outdated email in ${relPath}`);
+    assert.equal(/all 138 countries are (?:live|available)/i.test(content), false, `Misleading claim in ${relPath}`);
+    assert.equal(/additional customer surcharge|charged on top.*customer/i.test(content), false, `Misleading fee wording in ${relPath}`);
+    assert.equal(/aggregateRating/i.test(content), false, `No fake ratings in ${relPath}`);
+  }
+});
+
+test('Phase 3D serves indexable SEO/JSON-LD on /gift-cards, /gaming, and /usa-esim, keeps /social-media-services deferred, and enforces demo disclosures', async () => {
+  const tempDist = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-phase3d-'));
+  fs.writeFileSync(
+    path.join(tempDist, 'index.html'),
+    '<!doctype html><html><head><title>Placeholder</title></head><body>SPA_OK</body></html>',
+  );
+
+  try {
+    const app = createServerApp({
+      nodeEnv: 'production',
+      appUrl: 'https://hustlehub.example',
+      distDir: tempDist,
+    });
+
+    await withTestServer(app, async (baseUrl) => {
+      const seenTitles = new Set<string>();
+      const seenDescriptions = new Set<string>();
+      const routes = [
+        { route: '/gift-cards', query: '?brand=cloudplay&utm_source=test', faqCount: GIFT_CARDS_FAQ_ITEMS.length },
+        { route: '/gaming', query: '?game=codm&ref=pricing', faqCount: GAMING_FAQ_ITEMS.length },
+        { route: '/usa-esim', query: '?plan=10gb&ref=home', faqCount: USA_ESIM_FAQ_ITEMS.length },
+      ];
+
+      for (const item of routes) {
+        const res = await fetch(`${baseUrl}${item.route}${item.query}`);
+        assert.equal(res.status, 200, `Expected 200 for ${item.route}`);
+        assert.equal(res.headers.get('x-robots-tag'), null);
+        const html = await res.text();
+        assert.match(html, /<meta name="robots" content="index, follow"\s*\/>/);
+        assert.match(
+          html,
+          new RegExp(`<link rel="canonical" href="https://hustlehub\\.example${item.route}"\\s*/>`),
+        );
+        assert.equal(html.includes(item.query), false);
+
+        const titleMatch = html.match(/<title>([^<]+)<\/title>/);
+        const descMatch = html.match(/<meta name="description" content="([^"]+)"\s*\/>/);
+        assert.ok(titleMatch && titleMatch[1].length > 10);
+        assert.ok(descMatch && descMatch[1].length > 40);
+        assert.equal(seenTitles.has(titleMatch[1]), false);
+        assert.equal(seenDescriptions.has(descMatch[1]), false);
+        seenTitles.add(titleMatch[1]);
+        seenDescriptions.add(descMatch[1]);
+
+        const jsonLdMatch = html.match(
+          /<script id="hh-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/,
+        );
+        assert.ok(jsonLdMatch, `Missing JSON-LD on ${item.route}`);
+        const rawJsonLd = jsonLdMatch[1];
+        assert.equal(
+          /aggregateRating|"review"|"offers"|"availability"/i.test(rawJsonLd),
+          false,
+          `No fabricated ratings/reviews/offers/stock on ${item.route}`,
+        );
+        const parsed = JSON.parse(rawJsonLd) as { '@graph': Array<Record<string, unknown>> };
+        const graphTypes = parsed['@graph'].map((node) => node['@type']);
+        for (const expectedType of ['Organization', 'BreadcrumbList', 'WebPage', 'Service', 'FAQPage']) {
+          assert.ok(graphTypes.includes(expectedType), `Expected ${expectedType} on ${item.route}`);
+        }
+        const faqNode = parsed['@graph'].find((n) => n['@type'] === 'FAQPage') as {
+          mainEntity: unknown[];
+        };
+        assert.equal(faqNode.mainEntity.length, item.faqCount);
+      }
+
+      // Deferred Social Media Services route must remain 404 / noindex, nofollow
+      const smRes = await fetch(`${baseUrl}/social-media-services`);
+      assert.equal(smRes.status, 404);
+      assert.equal(smRes.headers.get('x-robots-tag'), 'noindex, nofollow');
+      const smHtml = await smRes.text();
+      assert.match(smHtml, /<meta name="robots" content="noindex, nofollow"\s*\/>/);
+    });
+  } finally {
+    fs.rmSync(tempDist, { recursive: true, force: true });
+  }
+
+  // Verify demo selectors match canonical repository state & Pro-only entitlements
+  const giftCards = getGiftCardDemoProducts();
+  const gaming = getGamingDemoProducts();
+  const esim = getUsaEsimDemoProducts();
+  assert.equal(giftCards.length, 1);
+  assert.equal(giftCards[0].productId, 'prod-05');
+  assert.equal(gaming.length, 2);
+  assert.ok(gaming.some((p) => p.productId === 'prod-09' && /CODM/i.test(p.name)));
+  assert.equal(esim.length, 1);
+  assert.equal(esim[0].productId, 'prod-06');
+  for (const prod of [...giftCards, ...gaming, ...esim]) {
+    assert.equal(prod.isDemoData, true);
+    assert.equal(prod.subscriptionEligibility, 'pro_only');
+  }
+
+  // Verify Phase 3D files uphold honest disclosures & commercial accuracy
+  for (const relPath of [
+    'src/data/proProductPagesContent.ts',
+    'src/pages/GiftCardsPage.tsx',
+    'src/pages/GamingPage.tsx',
+    'src/pages/UsaEsimPage.tsx',
+  ]) {
+    const content = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+    assert.equal(/Milestone 1\b/i.test(content), false, `Unexpected Milestone 1 in ${relPath}`);
+    assert.equal(/support@hustlehub\.app/i.test(content), false, `Outdated email in ${relPath}`);
+    assert.equal(/aggregateRating/i.test(content), false, `No fake ratings in ${relPath}`);
+    assert.equal(/fake followers|fake likes|fake views|guaranteed organic/i.test(content), false, `Prohibited claim in ${relPath}`);
+    assert.equal(
+      /(?<!\bnot (?:an |a )?)(?<!\bno extra )(?<!\bnever (?:an |a )?)\badditional customer surcharge\b/i.test(content),
+      false,
+      `Misleading fee copy in ${relPath}`,
+    );
+    assert.match(content, /demo/i, `Expected explicit demo disclosure in ${relPath}`);
+  }
+});
+
+test('Deferred Social Media Services (including prod-03) are excluded from customer-facing catalog APIs and filters while eligible products and compliance rules remain intact', async () => {
+  const firestoreClient = createInMemoryFirestore();
+  // Seed an active Firestore listing in the deferred category to prove dynamic records are also hidden
+  await firestoreClient.commitWrites([
+    {
+      type: 'upsert',
+      docPath: 'products/dyn-deferred-social-01',
+      data: {
+        name: 'Active Dynamic Social Campaign',
+        description: 'Authorised ad campaign seeded directly in Firestore.',
+        category: 'Social media services',
+        supplierId: 'sup-active-social',
+        supplierDisplayName: 'Partner Social Co',
+        supplierCostKobo: 500000,
+        suggestedSellingPriceKobo: 750000,
+        status: 'active',
+        isDemoData: false,
+      },
+    },
+  ]);
+
+  const app = createServerApp({
+    nodeEnv: 'development',
+    verifyToken: mockVerifyToken,
+    firestoreClient,
+  });
+
+  await withTestServer(app, async (baseUrl) => {
+    // Give uid-reseller-2 an active Pro subscription to prove Pro callers also do not see deferred items
+    const initPro = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'pro', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const refPro = ((await initPro.json()) as { payment: { reference: string } }).payment.reference;
+    await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: refPro, simulatedOutcome: 'success' }),
+    });
+
+    // 1. Both Starter and Pro callers do not receive prod-03 or deferred Firestore listings; other 8 products remain
+    for (const token of ['valid-reseller-verified', 'valid-other-verified']) {
+      const res = await fetch(`${baseUrl}/api/v1/catalog/products`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        effectivePlan: string;
+        products: Array<{ productId: string; category: string; eligibleForCaller: boolean }>;
+      };
+      const ids = json.products.map((p) => p.productId);
+      assert.equal(ids.includes('prod-03'), false, `prod-03 leaked for ${json.effectivePlan}`);
+      assert.equal(
+        ids.includes('dyn-deferred-social-01'),
+        false,
+        `Deferred Firestore listing leaked for ${json.effectivePlan}`,
+      );
+      assert.equal(
+        json.products.some((p) => p.category === 'Social media services'),
+        false,
+      );
+      for (const expectedId of ['prod-01', 'prod-02', 'prod-04', 'prod-05', 'prod-06', 'prod-07', 'prod-08', 'prod-09']) {
+        assert.equal(ids.includes(expectedId), true, `Missing eligible product ${expectedId}`);
+      }
+      if (json.effectivePlan === 'starter') {
+        assert.equal(json.products.filter((p) => p.eligibleForCaller).length, 2);
+      } else {
+        assert.equal(json.products.filter((p) => p.eligibleForCaller).length, 8);
+      }
+    }
+
+    // 2. Customer-facing assistant endpoint also excludes prod-03 and deferred Firestore items
+    const assistantRes = await fetch(`${baseUrl}/api/v1/catalog/assistant?planId=pro`, {
+      headers: { Authorization: 'Bearer valid-other-verified' },
+    });
+    assert.equal(assistantRes.status, 200);
+    const assistantJson = (await assistantRes.json()) as {
+      recommendations: Array<{ product: { productId: string; category: string } }>;
+    };
+    assert.equal(
+      assistantJson.recommendations.some(
+        (r) => r.product.productId === 'prod-03' || r.product.category === 'Social media services',
+      ),
+      false,
+    );
+    assert.equal(assistantJson.recommendations.length, 8);
+
+    // 3. Deferred category cannot be accessed through category, tier, or search query filters
+    for (const query of [
+      `category=${encodeURIComponent('Social media services')}`,
+      `category=${encodeURIComponent('  social media services  ')}`,
+      `search=${encodeURIComponent('Social')}`,
+    ]) {
+      const filterRes = await fetch(`${baseUrl}/api/v1/catalog/products?${query}`, {
+        headers: { Authorization: 'Bearer valid-other-verified' },
+      });
+      assert.equal(filterRes.status, 200);
+      const filterJson = (await filterRes.json()) as { products: Array<{ productId: string }> };
+      assert.deepEqual(filterJson.products, [], `Expected empty result for query: ${query}`);
+    }
+
+    const proTierRes = await fetch(`${baseUrl}/api/v1/catalog/products?tier=pro_only`, {
+      headers: { Authorization: 'Bearer valid-other-verified' },
+    });
+    assert.equal(proTierRes.status, 200);
+    const proTierJson = (await proTierRes.json()) as {
+      products: Array<{ productId: string; category: string }>;
+    };
+    assert.equal(proTierJson.products.length, 6);
+    assert.equal(proTierJson.products.some((p) => p.productId === 'prod-03'), false);
+
+    // 4. Backend prohibited-product compliance validation remains enforced for suppliers
+    const regSup = await fetch(`${baseUrl}/api/v1/suppliers/register`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        businessName: 'Compliance Check Supplier',
+        contactEmail: 'compliance@example.com',
+        contactPhone: '+2348000000123',
+        categoriesSupported: ['Social media services'],
+        complianceAttestationAccepted: true,
+      }),
+    });
+    assert.equal(regSup.status, 201);
+    const supId = ((await regSup.json()) as { supplier: { supplierId: string } }).supplier.supplierId;
+    await fetch(`${baseUrl}/api/v1/admin/suppliers/${supId}/review`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approved' }),
+    });
+
+    const badRes = await fetch(`${baseUrl}/api/v1/suppliers/products`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Fake followers & likes boost',
+        description: 'Automated bots with guaranteed organic growth.',
+        category: 'Social media services',
+        supplierCostKobo: 200000,
+        suggestedSellingPriceKobo: 350000,
+      }),
+    });
+    assert.equal(badRes.status, 400);
+    assert.equal(((await badRes.json()) as { error: { code: string } }).error.code, 'POLICY_VIOLATION');
+
+    // 5. Direct product-ID eligible-check and checkout reject prod-03 and deferred Firestore listing for BOTH Starter and Pro,
+    //    even if a caller attempts to spoof category in the request body.
+    const initStarter = await fetch(`${baseUrl}/api/v1/payments/initiate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: 'starter', billingPeriod: 'monthly', channel: 'card' }),
+    });
+    const refStarter = ((await initStarter.json()) as { payment: { reference: string } }).payment.reference;
+    await fetch(`${baseUrl}/api/v1/payments/verify`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reference: refStarter, simulatedOutcome: 'success' }),
+    });
+
+    for (const [token, storeId] of [
+      ['valid-reseller-verified', 'uid-reseller-1'],
+      ['valid-other-verified', 'uid-reseller-2'],
+    ] as const) {
+      for (const deferredId of ['prod-03', 'dyn-deferred-social-01']) {
+        const eligRes = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ productId: deferredId, category: 'Virtual numbers' }),
+        });
+        assert.equal(eligRes.status, 403);
+        const eligJson = (await eligRes.json()) as { error: { code: string; message: string } };
+        assert.equal(eligJson.error.code, 'CATEGORY_DEFERRED');
+        assert.equal(/social|prod-03|dyn-deferred|partner/i.test(eligJson.error.message), false);
+
+        const checkoutRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            storeId,
+            productId: deferredId,
+            quantity: 1,
+            category: 'Virtual numbers',
+          }),
+        });
+        assert.equal(checkoutRes.status, 403);
+        const checkoutJson = (await checkoutRes.json()) as { error: { code: string; message: string } };
+        assert.equal(checkoutJson.error.code, 'CATEGORY_DEFERRED');
+        assert.equal(/social|prod-03|dyn-deferred|partner/i.test(checkoutJson.error.message), false);
+      }
+    }
+
+    // 5b. Invalid IDs, missing products, path-segment IDs, and whitespace-variant deferred Firestore category values are handled safely
+    await firestoreClient.commitWrites([
+      {
+        type: 'upsert',
+        docPath: 'products/dyn-deferred-weird-ws',
+        data: {
+          name: 'Whitespace Deferred Listing',
+          description: 'Malformed category spacing.',
+          category: '  SOCIAL   media\tSERVICES  ',
+          supplierId: 'sup-active-social',
+          supplierDisplayName: 'Partner Social Co',
+          supplierCostKobo: 500000,
+          suggestedSellingPriceKobo: 750000,
+          status: 'active',
+          isDemoData: false,
+        },
+      },
+    ]);
+
+    const weirdWsCheckout = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storeId: 'uid-reseller-2', productId: 'dyn-deferred-weird-ws', quantity: 1 }),
+    });
+    assert.equal(weirdWsCheckout.status, 403);
+    assert.equal(((await weirdWsCheckout.json()) as { error: { code: string } }).error.code, 'CATEGORY_DEFERRED');
+
+    const emptyIdRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storeId: 'uid-reseller-2', productId: '   ', quantity: 1 }),
+    });
+    assert.equal(emptyIdRes.status, 400);
+
+    for (const missingId of ['does-not-exist-999', 'foo/bar', '../users/uid-reseller-1']) {
+      const missingRes = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storeId: 'uid-reseller-2', productId: missingId, quantity: 1 }),
+      });
+      assert.equal(missingRes.status, 404, `Expected 404 for ${missingId}`);
+      assert.equal(((await missingRes.json()) as { error: { code: string } }).error.code, 'PRODUCT_NOT_FOUND');
+    }
+
+    // Confirm ZERO orders, ZERO ledger entries, ZERO order audit logs, and NO extra payments were created by any rejected attempt
+    const ordersAfterReject = await firestoreClient.runQuery({ collectionId: 'orders', limit: 50 }, 'valid-admin');
+    const ledgerAfterReject = await firestoreClient.runQuery({ collectionId: 'ledgerTransactions', limit: 50 }, 'valid-admin');
+    const paymentsAfterReject = await firestoreClient.runQuery({ collectionId: 'subscriptionPayments', limit: 50 }, 'valid-admin');
+    const auditAfterReject = await firestoreClient.runQuery({ collectionId: 'auditLogs', limit: 100 }, 'valid-admin');
+    assert.equal(ordersAfterReject.length, 0);
+    assert.equal(ledgerAfterReject.length, 0);
+    // Only the 2 subscription initiation payments (Pro + Starter) should exist
+    assert.equal(paymentsAfterReject.length, 2);
+    assert.equal(
+      auditAfterReject.some((row) => row.data.action === 'order_created_pending_payment'),
+      false,
+    );
+
+    // 6. Eligible products continue to succeed for Starter (prod-01) and Pro (prod-04)
+    const starterEligOk = await fetch(`${baseUrl}/api/v1/sales/eligible-check`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-reseller-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ productId: 'prod-01' }),
+    });
+    assert.equal(starterEligOk.status, 200);
+
+    const proCheckoutOk = await fetch(`${baseUrl}/api/v1/orders/checkout`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer valid-other-verified', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ storeId: 'uid-reseller-2', productId: 'prod-04', quantity: 1 }),
+    });
+    assert.equal(proCheckoutOk.status, 201);
+    const ordersAfterEligible = await firestoreClient.runQuery({ collectionId: 'orders', limit: 50 }, 'valid-admin');
+    assert.equal(ordersAfterEligible.length, 1);
+  });
+});
+
+
 
 
 

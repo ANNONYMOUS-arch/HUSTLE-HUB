@@ -66,16 +66,19 @@ function StepIllustration({ stepNumber }: { stepNumber: string }) {
 
 export function HowItWorksSection() {
   return (
-    <section id="how-it-works" className="scroll-mt-20 py-16 lg:py-24 bg-white">
+    <section
+      id="how-it-works"
+      className="scroll-mt-20 py-16 lg:py-24 bg-[linear-gradient(135deg,#EFF6FF_0%,#DBEAFE_100%)] border-b border-[#BFDBFE]/80"
+    >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="max-w-2xl space-y-3 mb-12">
-          <p className="text-xs font-bold tracking-wider uppercase text-[#525866]">
+          <p className="text-xs font-bold tracking-wider uppercase text-[#1D4ED8]">
             How It Works
           </p>
           <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[#0D0F12]">
             Three simple steps to launch your digital store
           </h2>
-          <p className="text-base text-[#525866] leading-relaxed">
+          <p className="text-base text-[#334155] leading-relaxed">
             Focus on sharing your storefront and serving customers while HUSTLE HUB powers the
             catalog and order infrastructure.
           </p>
@@ -85,7 +88,7 @@ export function HowItWorksSection() {
           {HOW_IT_WORKS_STEPS.map((step) => (
             <div
               key={step.stepNumber}
-              className="rounded-[20px] bg-white border border-[#E5E5E0] p-7 flex flex-col justify-between space-y-6 shadow-[0_2px_10px_rgba(13,15,18,0.03)]"
+              className="rounded-[20px] bg-white border border-[#BFDBFE]/90 p-7 flex flex-col justify-between space-y-6 shadow-[0_10px_28px_-16px_rgba(29,78,216,0.16)]"
             >
               <div className="space-y-4">
                 <div className="inline-flex items-center justify-center w-11 h-11 rounded-[12px] bg-[#FDE047] font-heading text-base font-extrabold text-[#0D0F12] tabular-nums">
